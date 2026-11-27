@@ -42,6 +42,11 @@ RATE_LIMIT_RE = re.compile(
     r"(rate limit|too many requests|quota exceeded|overloaded|限流|额度不足|频率超限|429)",
     re.IGNORECASE,
 )
+PERMISSION_DENIED_RE = re.compile(
+    r"(permission denied|tool was denied|denied because|requires permission|not allowed|权限被拒|被拒绝|拒绝访问|无法读取)",
+    re.IGNORECASE,
+)
+UNRESOLVED_CATEGORIES = frozenset({"", "需人工复核", "无法判定", "证据不足"})
 
 
 class HeadlessError(RuntimeError):
@@ -284,7 +289,7 @@ def build_headless_prompt(
             items_json,
             "",
             "请严格按本批规则逐条独立判定，原样保留每条 记录ID，不得遗漏、重复或篡改。",
-            "同一清单（相同 试剂清单号）内 试剂名称、CAS号、type 和 desc 相同的重复试剂须给出一致类别；无法判定时类别填“需人工复核”，不得猜测。",
+            "同一清单（相同 试剂清单号）内 试剂名称、CAS号、type 和 desc 相同的重复试剂须给出一致类别；名称残缺、取代基片段、命名不规范/化学上不成立、无可靠CAS或关键组成无法唯一确认时，直接按 BUS-UNK-IDENTITY-COMPOSITION-001 判为“未知类”，不要改填“需人工复核”；仅当本批规则本身缺失、版本冲突或明显矛盾无法消解时才填“需人工复核”，不得猜测。",
             "每条 判断依据 须完整写明适用规则及事实来源（模型知识如实标注）。",
             output_line,
         ])
@@ -300,7 +305,7 @@ def classify_cli_error(text: str) -> str:
     return "process_failed"
 
 
-def _extract_result_envelope(raw_stdout: str) -> dict[str, Any]:
+def _parse_cli_events(raw_stdout: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     text = (raw_stdout or "").strip()
     if not text:
         raise HeadlessError("CodeBuddy 无头 CLI 未返回任何输出。", code="protocol_error")
@@ -309,14 +314,58 @@ def _extract_result_envelope(raw_stdout: str) -> dict[str, Any]:
     except json.JSONDecodeError as error:
         raise HeadlessError(f"CodeBuddy 无头 CLI 输出不是合法 JSON：{error}", code="protocol_error") from error
     if isinstance(parsed, dict):
-        return parsed
+        return [parsed], parsed
     if isinstance(parsed, list) and parsed:
-        for event in reversed(parsed):
-            if isinstance(event, dict) and (event.get("type") == "result" or "structured_output" in event):
-                return event
-        if isinstance(parsed[-1], dict):
-            return parsed[-1]
+        events = [ev for ev in parsed if isinstance(ev, dict)]
+        for event in reversed(events):
+            if event.get("type") == "result" or "structured_output" in event:
+                return events, event
+        if events:
+            return events, events[-1]
     raise HeadlessError("CodeBuddy 无头 CLI 输出缺少结果事件。", code="protocol_error")
+
+
+def _extract_result_envelope(raw_stdout: str) -> dict[str, Any]:
+    _, envelope = _parse_cli_events(raw_stdout)
+    return envelope
+
+
+def _tool_output_text(output: Any) -> str:
+    if isinstance(output, str):
+        return output
+    if isinstance(output, dict):
+        parts: list[str] = []
+        for key in ("text", "content", "error", "message"):
+            val = output.get(key)
+            if isinstance(val, str) and val:
+                parts.append(val)
+        return "\n".join(parts)
+    return ""
+
+
+def _inspect_read_events(events: list[dict[str, Any]], expected_rules_sha256: str = "") -> dict[str, Any]:
+    read_completed = 0
+    read_failed = 0
+    rules_sha_observed = False
+    sha_needle = expected_rules_sha256.strip().lower()
+    for event in events:
+        if event.get("type") != "function_call_result":
+            continue
+        if str(event.get("name") or "").strip() != "Read":
+            continue
+        status = str(event.get("status") or "").strip().lower()
+        out_text = _tool_output_text(event.get("output"))
+        if status == "completed" and not PERMISSION_DENIED_RE.search(out_text):
+            read_completed += 1
+            if sha_needle and sha_needle in out_text.lower():
+                rules_sha_observed = True
+        else:
+            read_failed += 1
+    return {
+        "read_completed_count": read_completed,
+        "read_failed_count": read_failed,
+        "rules_sha_observed": rules_sha_observed,
+    }
 
 
 def _extract_structured_payload(envelope: dict[str, Any]) -> dict[str, Any]:
@@ -359,15 +408,19 @@ def parse_cli_output(
     expected_batch_id: str,
     expected_record_ids: set[str],
     raw_stderr: str = "",
+    require_rule_read: bool = False,
+    expected_rules_sha256: str = "",
 ) -> tuple[list[dict[str, str]], dict[str, Any]]:
-    """Independently validate CLI envelope, batch_id, and complete record set."""
-    envelope = _extract_result_envelope(raw_stdout)
+    """Independently validate CLI envelope, rule-read evidence, batch_id, and complete record set."""
+    events, envelope = _parse_cli_events(raw_stdout)
+    read_stats = _inspect_read_events(events, expected_rules_sha256=expected_rules_sha256)
     metadata = {
         "subtype": str(envelope.get("subtype") or ""),
         "is_error": bool(envelope.get("is_error")),
         "duration_ms": envelope.get("duration_ms"),
         "num_turns": envelope.get("num_turns"),
         "permission_denials_count": len(envelope.get("permission_denials") or []),
+        **read_stats,
     }
     if envelope.get("is_error"):
         detail = str(envelope.get("result") or raw_stderr or "CodeBuddy CLI 返回错误").strip()
@@ -381,6 +434,22 @@ def parse_cli_output(
         if code == "rate_limited":
             raise HeadlessError(f"CodeBuddy 触发限流或额度限制：{detail[:200]}", code=code, metadata=metadata)
         raise HeadlessError(f"CodeBuddy 无头执行失败：{detail[:200]}", code=code, metadata=metadata)
+
+    if read_stats["read_failed_count"] > 0 and read_stats["read_completed_count"] == 0:
+        raise HeadlessError(
+            "CodeBuddy 无头 CLI 读取规则文件被拒绝或失败，已中止本批导入。",
+            code="permission_denied",
+            metadata=metadata,
+        )
+    if require_rule_read:
+        if read_stats["read_completed_count"] == 0 or (
+            expected_rules_sha256.strip() and not read_stats["rules_sha_observed"]
+        ):
+            raise HeadlessError(
+                "CodeBuddy 无头 CLI 未成功读取本批 rules_compact 规则清单（未观测到源规则 SHA-256），拒绝采纳判定结果。",
+                code="permission_denied",
+                metadata=metadata,
+            )
 
     payload = _extract_structured_payload(envelope)
     actual_batch_id = str(payload.get("batch_id") or "").strip()
@@ -422,6 +491,19 @@ def parse_cli_output(
         raise HeadlessError(
             f"无头返回遗漏 {len(missing)} 条记录（疑似截断）。",
             code="protocol_error",
+            metadata=metadata,
+        )
+    if (
+        normalized
+        and all(row["物化特性类别"] in UNRESOLVED_CATEGORIES for row in normalized)
+        and all(
+            "read" in row["判断依据"].lower() and PERMISSION_DENIED_RE.search(row["判断依据"])
+            for row in normalized
+        )
+    ):
+        raise HeadlessError(
+            "CodeBuddy 无头 CLI 全部条目因 Read 权限被拒无法读取规则而未判定，已中止本批导入。",
+            code="permission_denied",
             metadata=metadata,
         )
     return normalized, metadata
@@ -572,6 +654,7 @@ class WorkBuddyHeadless:
             use_json_schema=use_json_schema,
         )
 
+        tool_list = [tool for tool in configured_tools.split(",") if tool]
         command = [
             str(paths.node_executable),
             str(paths.cli_script),
@@ -585,6 +668,10 @@ class WorkBuddyHeadless:
             "--add-dir",
             str(batch_dir),
         ]
+        # CodeBuddy CLI requires repeated --allowedTools flags (not a single comma string)
+        # to pre-authorize Read across --add-dir when cwd is an isolated temp directory.
+        for tool in tool_list:
+            command.extend(["--allowedTools", tool])
         if use_json_schema:
             command.extend(["--json-schema", json.dumps(build_headless_schema(), ensure_ascii=False)])
         model = validate_model_name(self.config.get("model"), field_label="无头主模型")
@@ -720,6 +807,8 @@ class WorkBuddyHeadless:
             expected_batch_id=str(state["batch_id"]),
             expected_record_ids=expected_ids,
             raw_stderr=stderr_text,
+            require_rule_read=True,
+            expected_rules_sha256=str(state.get("rules_sha256") or ""),
         )
         freeze_and_publish_headless_result(bridge, state, judgments)
         return metadata

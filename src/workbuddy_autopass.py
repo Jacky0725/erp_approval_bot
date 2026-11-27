@@ -69,7 +69,7 @@ class WorkBuddyAutoPass:
             items = [item for item in batch["items"] if item["input"]["试剂清单号"] == number]
             if not items or batch["status"] in {"superseded_failed", "superseded_before_dispatch", "operator_discarded_for_rejudgment"}:
                 continue
-            if batch.get("operator_stop_task") or batch["status"] != "completed":
+            if batch.get("operator_stop_task") or batch["status"] not in {"completed", "review_pending"}:
                 return "存在未完成、人工复核或人工停止批次"
             for item in items:
                 if item["status"] != "saved" or item.get("error_code"):
@@ -88,7 +88,7 @@ class WorkBuddyAutoPass:
         if not records:
             raise ValueError("ERP 明细为空，无法确认整单")
         allowed = set(erp_property_options(self.bot.settings)) - {
-            "拒收类", "不建议接收类", "需人工复核", "无法判定", "证据不足", "-", ""}
+            "需人工复核", "无法判定", "证据不足", "-", ""}
         result = {}
         parent_ids = set()
         for row in records:

@@ -49,7 +49,7 @@ def test_submit_only_after_full_validation_and_confirm_twice(harness):
     h.button.click.assert_called_once()
 
 
-@pytest.mark.parametrize("kind", ["empty", "unmatched", "unknown_category", "reject", "no_id",
+@pytest.mark.parametrize("kind", ["empty", "unmatched", "unknown_category", "no_id",
     "no_parent", "not_wait", "duplicate", "wrong_list", "wrong_page", "pagination", "manual",
     "pending_batch", "stopped_batch", "review", "library", "library_confirm", "no_button"])
 def test_unsafe_lists_never_submit(harness, kind):
@@ -57,7 +57,6 @@ def test_unsafe_lists_never_submit(harness, kind):
     if kind == "empty": h.rows.clear()
     if kind == "unmatched": h.row["物化特性"] = "-"
     if kind == "unknown_category": h.row["物化特性"] = "ERP未配置的类别"
-    if kind == "reject": h.row["物化特性"] = "拒收类"
     if kind == "no_id": h.row.pop("_erp_record_id")
     if kind == "no_parent": h.row.pop("_erp_parent_id")
     if kind == "not_wait": h.row["_erp_parent_state"] = "done"
@@ -348,3 +347,38 @@ def test_approval_result_modal_without_confirm_button_fails_closed(harness):
 
     assert cancel_btn.clicks == 0
     assert h.service.receipt("SJ001") == "needs_review"
+
+
+def test_mixed_batch_review_in_other_list_does_not_block_completed_list(harness):
+    h = harness
+    h.bot.approval_write_mode = lambda: "generate_library"
+    h.bridge.batches.return_value = [
+        {
+            "status": "review_pending",
+            "generate_library": True,
+            "items": [
+                {
+                    "input": {"试剂清单号": "SJ001", "试剂名称": "sample"},
+                    "status": "saved",
+                    "library": {"status": "created_verified"},
+                },
+                {
+                    "input": {"试剂清单号": "SJ002", "试剂名称": "bad-name"},
+                    "status": "review",
+                },
+            ],
+        }
+    ]
+    h.service.run(["SJ001"])
+    h.button.click.assert_called_once()
+    assert h.service.receipt("SJ001") == "submitted_verified"
+    assert h.service.local_block("SJ002") == "存在未保存或失败明细"
+
+
+@pytest.mark.parametrize("category", ["未知类", "拒收类"])
+def test_unknown_and_reject_categories_are_allowed_to_auto_pass(harness, category):
+    h = harness
+    h.row["物化特性"] = category
+    h.service.run(["SJ001"])
+    h.button.click.assert_called_once()
+    assert h.service.receipt("SJ001") == "submitted_verified"
