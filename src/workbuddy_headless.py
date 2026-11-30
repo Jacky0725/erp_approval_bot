@@ -24,6 +24,7 @@ from typing import Any, Callable
 from task_control import SafeStop, checkpoint
 from workbuddy_result_writer import JUDGMENTS_NAME, parse_judgments, publish_result, valid_basis
 from workbuddy_rules import verify_compact
+from workbuddy_identity import IDENTITY_INSTRUCTIONS
 
 
 DEFAULT_HEADLESS_TOOLS = "Read,WebSearch,WebFetch,StructuredOutput"
@@ -265,6 +266,8 @@ def build_headless_prompt(
         spec = str(inp.get("规格") or inp.get("规格单位") or "").strip()
         if spec:
             entry["规格"] = spec
+        if item.get("identity_evidence"):
+            entry["本地身份核验"] = item["identity_evidence"]
         items_payload.append(entry)
     items_json = json.dumps(items_payload, ensure_ascii=False, indent=2)
     header = sanitize_headless_instructions(instructions_text)
@@ -289,8 +292,10 @@ def build_headless_prompt(
             items_json,
             "",
             "请严格按本批规则逐条独立判定，原样保留每条 记录ID，不得遗漏、重复或篡改。",
-            "同一清单（相同 试剂清单号）内 试剂名称、CAS号、type 和 desc 相同的重复试剂须给出一致类别；名称残缺、取代基片段、命名不规范/化学上不成立、无可靠CAS或关键组成无法唯一确认时，直接按 BUS-UNK-IDENTITY-COMPOSITION-001 判为“未知类”，不要改填“需人工复核”；仅当本批规则本身缺失、版本冲突或明显矛盾无法消解时才填“需人工复核”，不得猜测。",
+            IDENTITY_INSTRUCTIONS,
+            "同一清单（相同 试剂清单号）内 试剂名称、CAS号、type 和 desc 相同的重复试剂须给出一致类别。",
             "每条 判断依据 须完整写明适用规则及事实来源（模型知识如实标注）。",
+            "按本批 BUS-AQUEOUS-PURE-001：单一已确认溶质的水溶液按该溶质纯品项目类别判定，硫酸、硝酸、高氯酸等浓度专项规则优先，其他已确认危险组分按类别优先级比较。注明采用的纯品依据及原始浓度。",
             output_line,
         ])
     )

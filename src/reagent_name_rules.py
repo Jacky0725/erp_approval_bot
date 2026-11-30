@@ -5,6 +5,25 @@ from typing import Any
 
 
 UNKNOWN_CATEGORY = "未知类"
+
+
+def name_identity_hold_reason(raw_name: str) -> str:
+    """Return a hold reason only for an ERP name that cannot identify a reagent."""
+    # Explicit unknown-name business rules are decisions, not invalid-name holds.
+    if unknown_reagent_name_reason(raw_name):
+        return ""
+    name = re.sub(r"\s+", "", str(raw_name or "")).strip()
+    if not name or name.lower() in {"-", "--", "?", "？", "无", "未知", "不详", "没写", "待确认", "unknown", "n/a", "none"}:
+        return "试剂名称缺失或仅为占位文字，无法确认物质身份。"
+    if re.match(r"(?i)^lot\s*[#:：]", name):
+        return "试剂名称仅为批号，无法确认物质身份。"
+    if name in {"白瓶", "红盖", "白盖", "无标签", "红盖白瓶"}:
+        return "试剂名称仅描述容器，无法确认物质身份。"
+    if any(token in name for token in ("未知", "不明", "无标签", "白瓶红盖")):
+        return "试剂名称为未知物或容器描述，无法确认物质身份。"
+    if name == "自制溶液":
+        return "试剂名称未说明溶质或组成，无法确认物质身份。"
+    return ""
 AMINO_ACID_FAMILY_LABEL = r"(?:(?:未知|不明|混合|复合)?氨基酸(?:类)?(?:混合物|混合液|溶液|标准品|标准溶液)?(?:[（(]?(?:种类|品种|具体品种)?(?:不明|未知)[）)]?)?|(?:unknown)?aminoacids?(?:mixture|solution|standard)?)"
 
 

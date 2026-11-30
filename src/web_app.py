@@ -1095,6 +1095,28 @@ async def api_review_llm_advice(request: Request) -> JSONResponse:
     return JSONResponse(result)
 
 
+@app.post("/api/workbuddy/rejudge_review")
+async def api_workbuddy_rejudge_review(request: Request) -> JSONResponse:
+    """Queue an explicit local rejudgment request, not an ERP operation."""
+    from workbuddy_bridge import WorkBuddyBridge
+
+    payload = await request.json()
+    if (not isinstance(payload, dict) or not isinstance(payload.get("batch_id"), str)
+            or not isinstance(payload.get("record_keys"), list)
+            or not all(isinstance(key, str) for key in payload["record_keys"])
+            or not isinstance(payload.get("reason"), str)):
+        raise HTTPException(status_code=400, detail="须提供 batch_id、record_keys 和 reason。")
+    with manager._lock:
+        if manager.running or TaskControl(ROOT_DIR).has_unsettled_recovery():
+            raise HTTPException(status_code=409, detail="任务正在运行或等待恢复，不能重新判定。")
+        bridge = WorkBuddyBridge(ROOT_DIR, load_settings())
+        try:
+            result = bridge.request_review_rejudgment(payload["batch_id"], payload["record_keys"], payload["reason"])
+        except (ValueError, RuntimeError) as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+    return JSONResponse({"requested": True, "request": result, "erp_written": False})
+
+
 @app.delete("/api/review")
 async def api_review_delete(request: Request) -> JSONResponse:
     if manager.status().get("running"):

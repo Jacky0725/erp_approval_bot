@@ -14,6 +14,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from workbuddy_bridge import RESULT_COLUMNS, WorkBuddyBridge
 from reagent_memory import ReagentMemory
+from reagent_name_rules import name_identity_hold_reason
 
 
 @pytest.fixture
@@ -123,13 +124,108 @@ def test_reviewed_row_only_reconciles_after_explicit_confirmation_and_erp_readba
     assert library_calls == ["1"] and not client.writes
 
 
-def test_reviewed_erp_record_is_not_rebatched_after_rules_or_identity_change(bridge):
+def test_unchanged_review_is_not_rebatched_after_rule_change(bridge):
     source = records(1)
     state = bridge.prepare(source)
     results(bridge, state, "需人工复核")
     bridge.process(state, Client(source), ReagentMemory(bridge.root_dir), dry_run=False)
     bridge.rules_path().write_bytes(b"new rules")
-    source[0]["试剂名称"] = "人工核对前已有名称更新"
+    assert bridge.prepare(source) is None
+
+
+@pytest.mark.parametrize("field,value", [("试剂名称", "1-溴-4-异丁基苯"), ("CAS号", "2051-99-2"),
+                                        ("type", "40%"), ("desc", "水溶液")])
+def test_corrected_review_is_rejudged_once_with_original_audit_preserved(bridge, field, value, capsys):
+    source = records(2)
+    state = bridge.prepare(source)
+    results(bridge, state, "需人工复核")
+    bridge.process(state, Client(source), ReagentMemory(bridge.root_dir), dry_run=False)
+    original = (bridge.batch_path(state) / "state.json").read_bytes()
+    source[0][field] = value
+    updated = bridge.prepare(source)
+    assert len(updated["items"]) == 1
+    item = updated["items"][0]
+    assert item["input"][field] == value
+    assert item["rejudges"] == [{"batch_id": state["batch_id"], "record_key": state["items"][0]["key"]}]
+    assert (bridge.batch_path(state) / "state.json").read_bytes() == original
+    assert bridge.prepare(source)["batch_id"] == updated["batch_id"]
+    bridge.report_pending_reviews({"SJ001"})
+    assert "[workbuddy review_pending] 1" in capsys.readouterr().out
+    client = Client(source)
+    results(bridge, updated)
+    bridge.process(updated, client, ReagentMemory(bridge.root_dir), dry_run=False)
+    assert client.writes == ["1"]
+    assert bridge.prepare(client.records) is None
+
+
+@pytest.mark.parametrize("change", ["sequence", "classified", "attempted", "library", "conflict", "held"])
+def test_review_rejudgment_does_not_bypass_other_guards(bridge, change):
+    source = records(1)
+    state = bridge.prepare(source)
+    results(bridge, state, "需人工复核")
+    bridge.process(state, Client(source), ReagentMemory(bridge.root_dir), dry_run=False)
+    source[0]["试剂名称"] = "修正名称"
+    if change == "sequence":
+        source[0]["试剂名称"] = state["items"][0]["input"]["试剂名称"]
+        source[0]["序号"] = "99"
+    elif change == "classified": source[0]["物化特性"] = "普通类"
+    elif change == "attempted": state["items"][0]["attempts"] = 1
+    elif change == "library": state["items"][0]["library"] = {"status": "sending"}
+    elif change == "conflict": state["items"][0]["error_code"] = "DUPLICATE_CATEGORY_CONFLICT"
+    elif change == "held":
+        state["status"] = "superseded_failed"
+        state["operator_disposition"] = {"reason": "operator_closed_uncertain_dispatch_without_replay"}
+    bridge.save(state)
+    assert bridge.prepare(source) is None
+
+
+def test_rejudgment_blocks_submission_until_new_result_is_saved(bridge):
+    from workbuddy_autopass import WorkBuddyAutoPass
+
+    source = records(1)
+    old = bridge.prepare(source)
+    results(bridge, old, "需人工复核")
+    bridge.process(old, Client(source), ReagentMemory(bridge.root_dir), dry_run=False)
+    source[0]["试剂名称"] = "2,4,6-三硝基苯甲酸"
+    updated = bridge.prepare(source)
+    client = Client(source)
+    bot = SimpleNamespace(root_dir=bridge.root_dir, settings={}, approval_write_mode=lambda: "multi_page",
+                          current_list_has_manual_review_item=lambda number: (False, ""))
+    service = WorkBuddyAutoPass(bot, bridge, client, None)
+    assert service.local_block("SJ001")
+    results(bridge, updated)
+    bridge.process(updated, client, ReagentMemory(bridge.root_dir), dry_run=False)
+    assert service.local_block("SJ001") == ""
+    saved_old = next(batch for batch in bridge.batches() if batch["batch_id"] == old["batch_id"])
+    assert saved_old["items"][0]["status"] == "review"
+
+
+def test_new_review_after_correction_is_not_reissued_unchanged(bridge, capsys):
+    source = records(1)
+    memory = ReagentMemory(bridge.root_dir)
+    old = bridge.prepare(source)
+    results(bridge, old, "需人工复核")
+    bridge.process(old, Client(source), memory, dry_run=False)
+    source[0]["试剂名称"] = "修正后仍需核实的名称"
+    updated = bridge.prepare(source)
+    results(bridge, updated, "需人工复核")
+    bridge.process(updated, Client(source), memory, dry_run=False)
+    assert bridge.prepare(source) is None
+    bridge.report_pending_reviews({"SJ001"})
+    assert "[workbuddy review_pending] 1" in capsys.readouterr().out
+
+
+def test_corrected_review_cannot_bypass_an_inflight_batch_on_other_rule_version(bridge):
+    source = records(1)
+    old = bridge.prepare(source)
+    results(bridge, old, "需人工复核")
+    bridge.process(old, Client(source), ReagentMemory(bridge.root_dir), dry_run=False)
+    source[0]["试剂名称"] = "修正一次"
+    inflight = bridge.prepare(source)
+    inflight["dispatch_state"] = "submitted"
+    bridge.save(inflight)
+    bridge.rules_path().write_bytes(b"updated rules")
+    source[0]["试剂名称"] = "再次修正"
     assert bridge.prepare(source) is None
 
 
@@ -426,6 +522,73 @@ def test_match_checkpoint_prevents_repeat_and_dry_run_is_read_only(bridge):
     assert calls==['SJ001']
 
 
+@pytest.mark.parametrize("name", ["", "没写", "自制溶液"])
+def test_invalid_name_skips_list_wide_match(bridge, name):
+    source = records(2)
+    source[0]["试剂名称"] = name
+    client = Client(source)
+    client.match_reagent_list = lambda number: pytest.fail("name hold must precede ERP list-wide match")
+    assert bridge.matched_records(client, "SJ001", dry_run=False) == source
+
+
+def test_clear_name_without_cas_can_still_match(bridge):
+    source = records(1)
+    source[0]["试剂名称"] = "乙醇"
+    client = Client(source)
+    client.match_reagent_list = lambda number: {"changes": [], "records": deepcopy(source)}
+    assert bridge.matched_records(client, "SJ001", dry_run=False) == source
+
+
+@pytest.mark.parametrize("name", ["未知药品（白瓶红盖）", "Lot#L2107277"])
+def test_explicit_unknown_names_are_not_held_and_can_match(bridge, name):
+    assert name_identity_hold_reason(name) == ""
+    source = records(1)
+    source[0]["试剂名称"] = name
+    client = Client(source)
+    calls = []
+    client.match_reagent_list = lambda number: calls.append(number) or {"changes": [], "records": deepcopy(source)}
+    bridge.matched_records(client, "SJ001", dry_run=False)
+    assert calls == ["SJ001"]
+
+
+def test_explicit_unknown_result_can_save_despite_identity_rule_in_basis(bridge):
+    source = records(1)
+    source[0]["试剂名称"] = "未知药品（白瓶红盖）"
+    state = bridge.prepare(source)
+    rows = results(bridge, state, "未知类")
+    rows[0]["判断依据"] = "BUS-UNK-IDENTITY-COMPOSITION-001：无法确认物质身份，命中未知物名称规则。"
+    pd.DataFrame(rows, columns=RESULT_COLUMNS).to_excel(bridge.batch_path(state) / "result.xlsx", index=False)
+    client = Client(source)
+    bridge.process(state, client, ReagentMemory(bridge.root_dir), dry_run=False)
+    assert client.writes == ["1"]
+    assert state["items"][0]["status"] == "saved"
+
+
+@pytest.mark.parametrize("name", ["", "没写", "自制溶液", "不明溶液"])
+def test_missing_or_unresolved_names_remain_held(name):
+    assert name_identity_hold_reason(name)
+
+
+@pytest.mark.parametrize("category,basis", [
+    ("未知类", "名称残缺，无法唯一确认物质身份。"),
+    ("普通类", "名称残缺，无法唯一确认物质身份。"),
+    ("未知类", "按 BUS-UNK-IDENTITY-COMPOSITION-001 处理。"),
+])
+def test_model_flags_invalid_identity_without_erp_write(bridge, category, basis):
+    source = records(2)
+    source[0]["试剂名称"] = "3,3-三甲基-1-丙炔"
+    state = bridge.prepare(source)
+    rows = results(bridge, state)
+    rows[0]["物化特性类别"] = category
+    rows[0]["判断依据"] = basis
+    pd.DataFrame(rows, columns=RESULT_COLUMNS).to_excel(bridge.batch_path(state) / "result.xlsx", index=False)
+    client = Client(source)
+    bridge.process(state, client, ReagentMemory(bridge.root_dir), dry_run=False)
+    assert client.writes == ["2"]
+    assert state["items"][0]["status"] == "review"
+    assert state["items"][1]["status"] == "saved"
+
+
 def test_match_response_lost_is_not_repeated(bridge):
     client=Client(records(1));calls=[]
     def match(number):
@@ -548,4 +711,106 @@ def test_larger_batch_rejects_foreign_extra_row_before_any_write(bridge):
     pd.DataFrame(rows,columns=RESULT_COLUMNS).to_excel(bridge.batch_path(state)/'result.xlsx',index=False)
     client=Client(records(30))
     with pytest.raises(ValueError):bridge.process(state,client,ReagentMemory(bridge.root_dir),dry_run=False)
+    assert not client.writes
+
+
+def test_explicit_rejudgment_of_unchanged_review_is_once_and_preserves_old_state(bridge):
+    from workbuddy_autopass import WorkBuddyAutoPass
+
+    source = records(1)
+    source[0]["试剂名称"] = "EB"
+    old = bridge.prepare(source)
+    memory = ReagentMemory(bridge.root_dir)
+    results(bridge, old, "需人工复核")
+    bridge.process(old, Client(source), memory, dry_run=False)
+    original = (bridge.batch_path(old) / "state.json").read_bytes()
+    keys = [old["items"][0]["key"]]
+    request = bridge.request_review_rejudgment(old["batch_id"], keys, "按新身份策略核查")
+    assert bridge.request_review_rejudgment(old["batch_id"], keys, "按新身份策略核查") == request
+    updated = bridge.prepare(source)
+    assert updated["batch_id"] != old["batch_id"]
+    assert updated["items"][0]["rejudges"][0]["request_id"] == request["request_id"]
+    assert (bridge.batch_path(old) / "state.json").read_bytes() == original
+    assert bridge.prepare(source)["batch_id"] == updated["batch_id"]
+    rows = results(bridge, updated, "未知类")
+    rows[0]["判断依据"] = '身份核验：{"status":"ambiguous","reason":"EB存在多个含义，无厂家或货号","source_url":"","searched":true}\nBUS-UNK-IDENTITY-COMPOSITION-001。'
+    pd.DataFrame(rows, columns=RESULT_COLUMNS).to_excel(bridge.batch_path(updated) / "result.xlsx", index=False)
+    client = Client(source)
+    bridge.process(updated, client, memory, dry_run=False)
+    assert client.writes == ["1"]
+    assert updated["items"][0]["erp_category"] == "未知类"
+    assert bridge.prepare(client.records) is None
+    bot = SimpleNamespace(root_dir=bridge.root_dir, settings={}, approval_write_mode=lambda: "multi_page",
+                          current_list_has_manual_review_item=lambda number: (False, ""))
+    assert WorkBuddyAutoPass(bot, bridge, client, None).local_block("SJ001") == ""
+
+
+@pytest.mark.parametrize("field,value", [("attempts", 1), ("write_started", True), ("library", {"status":"sending"})])
+def test_rejudgment_request_cannot_release_uncertain_writes(bridge, field, value):
+    source = records(1)
+    old = bridge.prepare(source)
+    results(bridge, old, "需人工复核")
+    bridge.process(old, Client(source), ReagentMemory(bridge.root_dir), dry_run=False)
+    old["items"][0][field] = value
+    bridge.save(old)
+    with pytest.raises(ValueError):
+        bridge.request_review_rejudgment(old["batch_id"], [old["items"][0]["key"]], "重新核查")
+
+
+def test_new_batch_freezes_verified_local_identity_in_both_protocols(bridge):
+    import shutil
+    (bridge.root_dir / "config").mkdir(exist_ok=True)
+    shutil.copy2(Path(__file__).resolve().parents[1] / "config/name_aliases.yaml",
+                 bridge.root_dir / "config/name_aliases.yaml")
+    source = records(1)
+    source[0]["试剂名称"] = "三甲沙林"
+    state = bridge.prepare(source)
+    evidence = state["items"][0]["identity_evidence"]
+    assert evidence["cas"] == "3902-71-4"
+    assert "3902-71-4" in pd.read_excel(bridge.batch_path(state) / "input.xlsx").iloc[0]["本地身份核验"]
+    from workbuddy_headless import build_headless_prompt
+    prompt = build_headless_prompt(state, bridge.batch_path(state))
+    assert "3902-71-4" in prompt and "不得仅凭模型记忆" in prompt
+
+
+def test_missing_name_with_stable_erp_id_can_be_classified_unknown(bridge):
+    source = records(1)
+    source[0]["试剂名称"] = ""
+    state = bridge.prepare(source)
+    rows = results(bridge, state, "未知类")
+    rows[0]["判断依据"] = '身份核验：{"status":"unresolved","reason":"名称为空且无CAS或标签资料","source_url":"","searched":true}\n按身份未知规则处理。'
+    pd.DataFrame(rows, columns=RESULT_COLUMNS).to_excel(bridge.batch_path(state) / "result.xlsx", index=False)
+    client = Client(source)
+    bridge.process(state, client, ReagentMemory(bridge.root_dir), dry_run=False)
+    assert state["items"][0]["status"] == "saved"
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_web_rejudgment_endpoint_is_local_and_rejects_active_tasks(bridge, monkeypatch, running):
+    import asyncio
+    import threading
+    from unittest.mock import AsyncMock
+    import web_app
+    from fastapi import HTTPException
+
+    source = records(1)
+    state = bridge.prepare(source)
+    results(bridge, state, "需人工复核")
+    client = Client(source)
+    bridge.process(state, client, ReagentMemory(bridge.root_dir), dry_run=False)
+    monkeypatch.setattr(web_app, "ROOT_DIR", bridge.root_dir)
+    monkeypatch.setattr(web_app, "load_settings", lambda: {})
+    monkeypatch.setattr(web_app, "manager", SimpleNamespace(_lock=threading.RLock(), running=running))
+    monkeypatch.setattr(web_app, "TaskControl", lambda root: SimpleNamespace(has_unsettled_recovery=lambda: False))
+    request = SimpleNamespace(json=AsyncMock(return_value={"batch_id": state["batch_id"],
+        "record_keys": [state["items"][0]["key"]], "reason": "核对新身份策略"}))
+    if running:
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(web_app.api_workbuddy_rejudge_review(request))
+        assert error.value.status_code == 409
+        assert not (bridge.directory / "review_rejudgments").exists()
+    else:
+        response = asyncio.run(web_app.api_workbuddy_rejudge_review(request))
+        assert json.loads(response.body)["erp_written"] is False
+        assert bridge.prepare(source)["items"][0]["rejudges"]
     assert not client.writes

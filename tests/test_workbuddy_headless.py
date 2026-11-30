@@ -143,6 +143,8 @@ def test_build_command_enforces_readonly_tools_and_scoped_add_dir(tmp_path: Path
     tools = cmd[cmd.index("--tools") + 1]
     assert "StructuredOutput" in tools
     assert "Bash" not in tools and "Write" not in tools and "PowerShell" not in tools
+    allowed_tools = [cmd[i + 1] for i, token in enumerate(cmd) if token == "--allowedTools"]
+    assert allowed_tools == ["Read", "WebSearch", "WebFetch", "StructuredOutput"]
     assert cmd[cmd.index("--model") + 1] == "hy4-preview"
     assert cmd[cmd.index("--fallback-model") + 1] == "deepseek-v4.1-flash"
 
@@ -230,6 +232,12 @@ def test_execute_batch_passes_long_utf8_stdin_freezes_digest_and_publishes_resul
     keys = [item["key"] for item in state["items"]]
     fake_stdout = json.dumps([
         {
+            "type": "function_call_result",
+            "name": "Read",
+            "status": "completed",
+            "output": {"type": "text", "text": json.dumps({"source_sha256": state["rules_sha256"]})},
+        },
+        {
             "type": "result",
             "subtype": "success",
             "is_error": False,
@@ -243,7 +251,7 @@ def test_execute_batch_passes_long_utf8_stdin_freezes_digest_and_publishes_resul
                     {"记录ID": keys[1], "物化特性类别": "普通类", "判断依据": "脱敏依据B"},
                 ],
             },
-        }
+        },
     ], ensure_ascii=False)
     captured_popen: dict[str, Any] = {}
     fake_proc = _FakePopen(stdout=fake_stdout)
@@ -864,3 +872,70 @@ def test_probe_auth_uses_isolated_cwd_not_credentials_dir(tmp_path: Path, monkey
     result = adapter.probe_auth(timeout_seconds=10)
     assert result["ok"] is True
     assert seen_cwds[0].resolve() != Path(cfg["headless"]["credentials_dir"]).resolve()
+
+
+def test_execute_batch_rejects_read_permission_denial_and_unverified_rule_read(tmp_path: Path, monkeypatch) -> None:
+    bridge, state = _prepare_isolated_batch(tmp_path)
+    keys = [item["key"] for item in state["items"]]
+    monkeypatch.setattr(wh, "_pid_is_alive", lambda _pid: False)
+
+    # 1. Exact reproduction: Read tool denied in non-interactive mode while exit=0 & permission_denials=[]
+    denied_stdout = json.dumps([
+        {
+            "type": "function_call_result",
+            "name": "Read",
+            "status": "failed",
+            "output": {"type": "text", "text": "Read tool was denied because this is running in non-interactive mode"},
+        },
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "permission_denials": [],
+            "structured_output": {
+                "batch_id": state["batch_id"],
+                "judgments": [
+                    {"记录ID": keys[0], "物化特性类别": "需人工复核", "判断依据": "无法完成判定：Read 权限被拒，无法读取 rules_compact。"},
+                    {"记录ID": keys[1], "物化特性类别": "需人工复核", "判断依据": "无法完成判定：Read 权限被拒，无法读取 rules_compact。"},
+                ],
+            },
+        },
+    ], ensure_ascii=False)
+    adapter = wh.WorkBuddyHeadless(
+        bridge.config,
+        popen_factory=lambda *a, **k: _FakePopen(stdout=denied_stdout),
+        poll_interval_seconds=0.05,
+    )
+    with pytest.raises(wh.HeadlessError) as exc_denied:
+        adapter.execute_batch(bridge, state, check_stop=lambda: None)
+    assert exc_denied.value.code == "permission_denied"
+    batch_dir = bridge.batch_path(state)
+    assert not (batch_dir / "judgments.json").exists()
+    assert not (batch_dir / "result.xlsx").exists()
+
+    # 2. Even if no failed Read event is emitted, missing rules_sha256 Read evidence must fail closed in execute_batch
+    no_read_stdout = json.dumps([
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "permission_denials": [],
+            "structured_output": {
+                "batch_id": state["batch_id"],
+                "judgments": [
+                    {"记录ID": keys[0], "物化特性类别": "易燃液体", "判断依据": "未读规则猜测"},
+                    {"记录ID": keys[1], "物化特性类别": "普通类", "判断依据": "未读规则猜测"},
+                ],
+            },
+        },
+    ], ensure_ascii=False)
+    adapter2 = wh.WorkBuddyHeadless(
+        bridge.config,
+        popen_factory=lambda *a, **k: _FakePopen(stdout=no_read_stdout),
+        poll_interval_seconds=0.05,
+    )
+    with pytest.raises(wh.HeadlessError) as exc_no_read:
+        adapter2.execute_batch(bridge, state, check_stop=lambda: None)
+    assert exc_no_read.value.code == "permission_denied"
+    assert not (batch_dir / "judgments.json").exists()
+    assert not (batch_dir / "result.xlsx").exists()

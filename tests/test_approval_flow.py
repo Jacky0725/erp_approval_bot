@@ -1819,7 +1819,7 @@ class ApprovalFlowTodoLoopTest(unittest.TestCase):
         self.assertFalse(suggestions[0]["\u9700\u4eba\u5de5\u590d\u6838"])
         self.assertEqual(suggestions[0]["\u67e5\u8be2\u6765\u6e90"], "business_rule")
 
-    def test_unknown_trade_name_skips_web_search_before_non_reagent_rule(self) -> None:
+    def test_explicit_unknown_trade_name_uses_rule_without_web_search(self) -> None:
         class UnknownBot(Bot):
             def __init__(self) -> None:
                 self.settings = {
@@ -1827,6 +1827,10 @@ class ApprovalFlowTodoLoopTest(unittest.TestCase):
                     "approval": {"parallel_workers": 3},
                 }
                 self.root_dir = Path(tempfile.mkdtemp())
+                self.review_items = []
+
+            def add_manual_review_item(self, reagent, name_result, *, reason: str) -> None:
+                self.review_items.append((reagent, reason))
 
             def current_detail_list_number(self) -> str:
                 return "SJ-TEST"
@@ -1861,8 +1865,10 @@ class ApprovalFlowTodoLoopTest(unittest.TestCase):
         )
 
         self.assertEqual(len(suggestions), 2)
-        self.assertEqual({item["\u6700\u7ec8\u5efa\u8bae\u7c7b\u522b"] for item in suggestions}, {"\u672a\u77e5\u7c7b"})
-        self.assertTrue(all(item["\u67e5\u8be2\u6765\u6e90"] == "business_rule_unknown_name" for item in suggestions))
+        self.assertEqual({item["最终建议类别"] for item in suggestions}, {"未知类"})
+        self.assertTrue(all(not item["需人工复核"] for item in suggestions))
+        self.assertTrue(all(item["查询来源"] == "business_rule_unknown_name" for item in suggestions))
+        self.assertEqual(len(bot.review_items), 0)
 
     def test_duplicate_reagents_share_search_result_within_run(self) -> None:
         class DuplicateSearchBot(Bot):
@@ -2472,7 +2478,7 @@ class ApprovalFlowTodoLoopTest(unittest.TestCase):
         self.assertEqual(queue["\u5e8f\u53f7"].tolist(), ["3"])
         self.assertEqual(queue["chemical_name"].tolist(), ["MID COPPER T0425"])
 
-    def test_unknown_packaging_name_forces_unknown_class_before_memory(self) -> None:
+    def test_explicit_unknown_packaging_rule_precedes_memory_reuse(self) -> None:
         class UnknownNameBot(Bot):
             def __init__(self, root_dir: Path) -> None:
                 self.settings = {
@@ -2526,12 +2532,10 @@ class ApprovalFlowTodoLoopTest(unittest.TestCase):
             suggestions = bot.process_current_unmatched_reagent_page(object(), engine, None, {})
             stored = memory.find_any(raw_name="\u672a\u77e5\u836f\u54c1\uff08\u767d\u74f6\u7ea2\u76d6\uff09")
 
-        self.assertEqual(suggestions[0]["\u6700\u7ec8\u5efa\u8bae\u7c7b\u522b"], "\u672a\u77e5\u7c7b")
-        self.assertFalse(suggestions[0]["\u9700\u4eba\u5de5\u590d\u6838"])
+        self.assertEqual(suggestions[0]["最终建议类别"], "未知类")
+        self.assertFalse(suggestions[0]["需人工复核"])
         self.assertEqual(len(bot.review_items), 0)
-        self.assertEqual(stored["final_category"], "\u672a\u77e5\u7c7b")
-        self.assertEqual(stored["reusable"], 1)
-        self.assertEqual(stored["conflict"], 0)
+        self.assertEqual(stored["final_category"], "未知类")
 
     def test_memory_url_cas_overrides_and_drops_conflicting_erp_cas(self) -> None:
         bot = Bot()

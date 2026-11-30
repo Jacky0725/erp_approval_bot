@@ -2082,7 +2082,7 @@
         tr.className = "memory-row";
         tr.setAttribute("role", "row");
         tr.dataset.id = row.id;
-        const categoryOptions = categoryOptionsHtml(row.final_category);
+        const categoryOptions = categoryOptionsHtml(row.erp_category || row.final_category);
         const reusable = boolValue(row.reusable);
         const manualVerified = boolValue(row.manual_verified);
         const conflict = boolValue(row.conflict);
@@ -2125,7 +2125,7 @@
             <span class="memory-row-status"></span>
           </td>
         `;
-        bindMemoryRowFlags(tr, savedFlags);
+        bindMemoryRowFlags(tr, savedFlags, row.final_category);
         tr.querySelector(".memory-open").addEventListener("click", () => {
           if (memoryState.loading) return;
           selectMemoryRow(tr);
@@ -2145,11 +2145,11 @@
       };
     }
 
-    function bindMemoryRowFlags(tr, savedFlags) {
+    function bindMemoryRowFlags(tr, savedFlags, savedCategory) {
       const save = tr.querySelector(".memory-save-flags");
       const fields = tr.querySelectorAll(".memory-row-flags input");
       const category = tr.querySelector(".memory-category");
-      category.dataset.savedValue = category.value;
+      category.dataset.savedValue = savedCategory || category.value;
       if (category.value) category.options[0].disabled = true;
       const draft = memoryStatusDrafts.get(tr.dataset.id);
       if (draft?.final_category && Array.from(category.options).some((option) => option.value === draft.final_category)) {

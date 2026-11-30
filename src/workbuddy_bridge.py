@@ -20,6 +20,7 @@ from openpyxl import load_workbook
 
 from audit_logger import AuditLogger
 from category_mapper import erp_candidates_for_rule_category, erp_property_options
+from reagent_name_rules import name_identity_hold_reason
 from excel_exports import write_excel_atomic
 from erp_api_client import ErpListNotPending, require_pending_match_records
 from runtime_paths import source_root
@@ -30,6 +31,7 @@ from workbuddy_result_writer import (
 )
 from workbuddy_rules import copy_compact, publish_compact, verify_compact
 from workbuddy_consistency import conflicting_groups, reagent_group_key
+from workbuddy_identity import IDENTITY_INSTRUCTIONS, IDENTITY_POLICY_VERSION, identity_result_issue, verified_local_identity
 
 
 REVIEW_CATEGORIES = {"", "需人工复核", "无法判定", "证据不足"}
@@ -103,6 +105,45 @@ def stable_erp_identity(record: dict[str, Any]) -> tuple[str, str]:
     return text(record.get("试剂清单号")), text(record.get("_erp_record_id"))
 
 
+def judgment_input(record: dict[str, Any]) -> tuple[str, ...]:
+    identity = record_identity(record)
+    return tuple(identity[field] for field in ("试剂名称", "CAS号", "type", "desc"))
+
+
+def review_can_be_rejudged(state: dict[str, Any], item: dict[str, Any]) -> bool:
+    # Only a settled model-review result can be replaced automatically. Never
+    # replay uncertain ERP/library operations, operator holds or dispatch failures.
+    return (state.get("status") == "review_pending" and not state.get("operator_stop_task")
+            and not state.get("replacement") and item.get("status") == "review"
+            and item.get("error_code") == "MODEL_UNRESOLVED"
+            and not item.get("attempts") and not item.get("write_started")
+            and not item.get("library") and not item.get("operator_confirmed_category"))
+
+
+def rejudged_review_keys(batches: list[dict[str, Any]]) -> set[tuple[str, str]]:
+    """Resolve durable per-row lineage without modifying historical review data."""
+    originals = {(batch["batch_id"], item["key"]): (batch, item)
+                 for batch in batches for item in batch["items"] if batch.get("batch_id") and item.get("key")}
+    replaced = set()
+    for batch in batches:
+        if (batch.get("status") == "superseded_before_dispatch"
+                or (batch.get("operator_disposition") or {}).get("reason") == DISCARDED_FOR_REJUDGMENT):
+            continue
+        for item in batch["items"]:
+            for prior in item.get("rejudges", []):
+                key = (prior["batch_id"], prior["record_key"])
+                original = originals.get(key)
+                if original is None or key[0] == batch["batch_id"]:
+                    continue
+                old_batch, old_item = original
+                if (review_can_be_rejudged(old_batch, old_item)
+                        and stable_erp_identity(old_item["input"]) == stable_erp_identity(item["input"])
+                        and (judgment_input(old_item["input"]) != judgment_input(item["input"])
+                             or prior.get("request_id"))):
+                    replaced.add(key)
+    return replaced
+
+
 class WorkBuddyBridge:
     def __init__(self, root_dir: Path, settings: dict[str, Any]):
         self.root_dir = Path(root_dir)
@@ -114,6 +155,43 @@ class WorkBuddyBridge:
     def rules_path(self) -> Path:
         path = Path(self.settings.get("paths", {}).get("structured_rules_excel", "config/rules_structured.xlsx"))
         return path if path.is_absolute() else self.root_dir / path
+
+    def request_review_rejudgment(self, batch_id: str, record_keys: list[str], reason: str) -> dict[str, Any]:
+        """Authorize selected settled reviews for a future run; never write ERP."""
+        if not record_keys or not reason.strip():
+            raise ValueError("必须选择复核记录并填写重新判定原因。")
+        with self.exclusive():
+            batches = self.batches()
+            batch = next((state for state in batches if state["batch_id"] == batch_id), None)
+            rejudged = rejudged_review_keys(batches)
+            selected = {item["key"]: item for item in (batch or {}).get("items", [])
+                        if item["key"] in record_keys}
+            if (not batch or len(selected) != len(set(record_keys))
+                    or any(not review_can_be_rejudged(batch, item) or (batch_id, key) in rejudged
+                           for key, item in selected.items())):
+                raise ValueError("仅能重新判定未尝试写入、未隔离且尚未被替代的模型复核记录。")
+            request = {"batch_id": batch_id, "record_keys": sorted(selected), "reason": reason.strip(),
+                       "policy_version": IDENTITY_POLICY_VERSION,
+                       "rules_sha256": hashlib.sha256(self.rules_path().read_bytes()).hexdigest()}
+            request_id = hashlib.sha256(json.dumps(request, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+            path = self.directory / "review_rejudgments" / f"{request_id}.json"
+            if not path.exists():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                request.update(request_id=request_id, requested_at=datetime.now().isoformat())
+                temporary = path.with_suffix(".tmp")
+                temporary.write_text(json.dumps(request, ensure_ascii=False, indent=2), encoding="utf-8")
+                self._replace_checkpoint(temporary, path)
+                self.audit.info(json.dumps({"event": "workbuddy_review_rejudgment_requested", **request}, ensure_ascii=False))
+            return json.loads(path.read_text(encoding="utf-8"))
+
+    def _requested_rejudgments(self, rule_digest: str) -> dict[tuple[str, str], str]:
+        result = {}
+        for path in (self.directory / "review_rejudgments").glob("*.json"):
+            request = json.loads(path.read_text(encoding="utf-8"))
+            if request["policy_version"] == IDENTITY_POLICY_VERSION and request["rules_sha256"] == rule_digest:
+                for key in request["record_keys"]:
+                    result[request["batch_id"], key] = request["request_id"]
+        return result
 
     def publish_compact_rules(self, workbook: bytes | None = None) -> Path:
         return publish_compact(self.directory / ".rules-cache", self.rules_path().read_bytes() if workbook is None else workbook)
@@ -404,6 +482,10 @@ class WorkBuddyBridge:
             self.audit.info(json.dumps({"event": "workbuddy_list_skipped", "list_number": number,
                                         "reason": str(error)}, ensure_ascii=False))
             return []
+        if any(name_identity_hold_reason(row.get("试剂名称") or row.get("name"))
+               and text(row.get("物化特性")) in EMPTY_PROPERTIES for row in records):
+            print(f"[workbuddy] 清单 {number} 含名称待核对项，跳过整单一键匹配。", flush=True)
+            return records
         if dry_run or not any(text(r.get("物化特性")) in EMPTY_PROPERTIES for r in records):
             return records
         # One list-level operation per set of ERP line ids. Persist before send;
@@ -586,26 +668,52 @@ class WorkBuddyBridge:
         held = self._held_identities(existing)
         held.update(identity for key, identities in self.isolatable_pauses(existing).items()
                     if key in (isolated or set()) for identity in identities)
-        pending_reviews = {(item["input"]["试剂清单号"], item["input"]["_erp_record_id"])
-                           for state in existing for item in state["items"]
-                           if requires_review(state, item)}
+        rejudged = rejudged_review_keys(existing)
+        requests = self._requested_rejudgments(rule_digest)
+        pending_reviews: dict[tuple[str, str], list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+        for state in existing:
+            for item in state["items"]:
+                if requires_review(state, item) and (state["batch_id"], item["key"]) not in rejudged:
+                    pending_reviews.setdefault(stable_erp_identity(item["input"]), []).append((state, item))
         stable_ids: set[tuple[str, str]] = set()
         selected = []
         size = configured_batch_size(self.config)
         for record in records:
             identity = record_identity(record)
-            if not identity["_erp_record_id"] or not identity["试剂清单号"] or not identity["试剂名称"]:
-                raise ValueError("WorkBuddy 输入缺少稳定明细 ID、清单号或试剂名称。")
-            if record_key(record) in known or text(record.get("物化特性")) not in EMPTY_PROPERTIES:
-                continue
+            if not identity["_erp_record_id"] or not identity["试剂清单号"]:
+                raise ValueError("WorkBuddy 输入缺少稳定明细 ID 或清单号。")
             stable_id = (identity["试剂清单号"], identity["_erp_record_id"])
-            if stable_id in pending_reviews or stable_id in held:
+            reviews = pending_reviews.get(stable_id, [])
+            requested = any((state["batch_id"], item["key"]) in requests for state, item in reviews)
+            if (record_key(record) in known and not requested) or text(record.get("物化特性")) not in EMPTY_PROPERTIES:
+                continue
+            if stable_id in held or any(not review_can_be_rejudged(state, item)
+                                       or (judgment_input(identity) == judgment_input(item["input"])
+                                           and (state["batch_id"], item["key"]) not in requests)
+                                       for state, item in reviews):
+                continue
+            if any(
+                stable_erp_identity(item["input"]) == stable_id
+                and not requires_review(state, item)
+                and (item.get("status") != "saved" or state.get("generate_library")
+                     and (item.get("library") or {}).get("status") not in LIBRARY_DONE)
+                and state["status"] not in {"completed", SUPERSEDED_FAILURE, "superseded_before_dispatch"}
+                and (reviews or state.get("dispatch_state")
+                     or state["status"] in {"imported", "needs_attention", "operator_stopped"})
+                for state in existing for item in state["items"]
+            ):
                 continue
             if stable_id in stable_ids:
                 raise ValueError("输入中同一 ERP 明细 ID 对应多条不同记录。")
             stable_ids.add(stable_id)
             known.add(record_key(record))
-            selected.append({"key": record_key(record), "input": identity, "status": "pending", "attempts": 0})
+            selected_item = {"key": record_key(record), "input": identity, "status": "pending", "attempts": 0}
+            if reviews:
+                selected_item["rejudges"] = [{"batch_id": state["batch_id"], "record_key": item["key"],
+                                             **({"request_id": requests[state["batch_id"], item["key"]]}
+                                                if (state["batch_id"], item["key"]) in requests else {})}
+                                             for state, item in reviews]
+            selected.append(selected_item)
             if len(selected) == size:
                 break
         if require_full and len(selected) != size:
@@ -627,7 +735,12 @@ class WorkBuddyBridge:
         elif replacement is None and not json_handoff and self.config.get("fixed_result_writer") is True:
             writer = (source_root() / "src" / "workbuddy_result_writer.py").read_bytes()
         batch_id = batch_id or self._new_batch_id()
-        state = {"batch_id": batch_id, "status": "waiting_result", "rules_sha256": rule_digest, "batch_size_limit": size, "items": selected}
+        state = {"batch_id": batch_id, "status": "waiting_result", "rules_sha256": rule_digest,
+                 "identity_policy_version": IDENTITY_POLICY_VERSION, "batch_size_limit": size, "items": selected}
+        for item in selected:
+            evidence = verified_local_identity(self.root_dir, self.settings, item["input"])
+            if evidence:
+                item["identity_evidence"] = evidence
         if replacement is not None:
             state["replaces_batch_id"] = replacement["batch_id"]
         timeout = self.config.get("selected_result_timeout_seconds")
@@ -646,7 +759,9 @@ class WorkBuddyBridge:
                 state["compact_rules_sha256"] = copy_compact(self.directory / ".rules-cache", path, rule_digest)
             except (OSError, ValueError, KeyError, TypeError) as error:
                 self._compact_fallback(state, error)
-        rows = [{**item["input"], "批次ID": batch_id, "记录ID": item["key"]} for item in selected]
+        rows = [{**item["input"], "批次ID": batch_id, "记录ID": item["key"],
+                 **({"本地身份核验": json.dumps(item["identity_evidence"], ensure_ascii=False)}
+                    if item.get("identity_evidence") else {})} for item in selected]
         write_excel_atomic(pd.DataFrame(rows), path / "input.xlsx")
         result_rows = [{"批次ID": batch_id, "记录ID": i["key"], "试剂名称": i["input"]["试剂名称"], "物化特性类别": "", "判断依据": ""} for i in selected]
         write_excel_atomic(pd.DataFrame(result_rows, columns=RESULT_COLUMNS), path / "result_template.xlsx")
@@ -659,6 +774,7 @@ class WorkBuddyBridge:
             f"试剂审批批次 {batch_id}，共 {len(selected)} 条。独立判定，不访问或写入 ERP，不修改规则。\n"
             f"输入：{path / 'input.xlsx'}\n规则：{path / 'rules.xlsx'}\n"
             f"请完整读取本批规则（含优先级及排除条件），以此快照为准。\n"
+            f"{IDENTITY_INSTRUCTIONS}\n"
             "优先复用已有 Excel 处理工具或可用 Python 环境，避免每批新建环境或重复安装依赖。\n"
             f"填写模板：{path / 'result_template.xlsx'}，仅一个工作表 Sheet1，严格五列：{'、'.join(RESULT_COLUMNS)}。\n"
             "批次ID、记录ID、试剂名称原样返回，每条一行，不漏项、不重复，不使用公式。"
@@ -869,8 +985,11 @@ class WorkBuddyBridge:
                       and b.get("rules_sha256") == state.get("rules_sha256")
                       and b.get("status") not in {SUPERSEDED_FAILURE, "superseded_before_dispatch", DISCARDED_FOR_REJUDGMENT}
                       and (b.get("operator_disposition") or {}).get("reason") != DISCARDED_FOR_REJUDGMENT]
+        rejudged = rejudged_review_keys([*historical, state])
         for batch in [*historical, state]:
             for item in batch["items"]:
+                if (batch["batch_id"], item["key"]) in rejudged:
+                    continue
                 category = (item.get("operator_confirmed_category") or item.get("reconciled_erp_category")
                             or (item.get("result") or {}).get("物化特性类别"))
                 if category is None:
@@ -951,6 +1070,14 @@ class WorkBuddyBridge:
                 continue
             result = item["result"]
             category = result["物化特性类别"]
+            basis = str(result.get("判断依据") or "")
+            name_issue = identity_result_issue(item["input"], category, basis, item.get("identity_evidence"))
+            if name_issue:
+                if not dry_run:
+                    self._record(state, item, "review", "名称核验", "MODEL_UNRESOLVED", name_issue)
+                else:
+                    print(f"[workbuddy preview] {item['input']['试剂名称']}：{name_issue}，不写 ERP。")
+                continue
             candidates = [c for c in erp_candidates_for_rule_category(category, self.settings) if c in erp_property_options(self.settings)]
             if dry_run:
                 print(f"[workbuddy preview] {item['input']['试剂名称']} -> {category}; ERP={candidates}")
@@ -1063,9 +1190,12 @@ class WorkBuddyBridge:
             raise RuntimeError(f"批次 {state['batch_id']} 有 {count} 条写入或入库待核对，类别保存状态和结果已保留。")
 
     def report_pending_reviews(self, scope: set[str] | None) -> None:
+        batches = self.batches()
+        rejudged = rejudged_review_keys(batches)
         records = {(item["input"]["试剂清单号"], item["input"]["_erp_record_id"])
-                   for state in self.batches() for item in state["items"]
-                   if pending_model_review(item) and (scope is None or item["input"]["试剂清单号"] in scope)}
+                   for state in batches for item in state["items"]
+                   if pending_model_review(item) and (state["batch_id"], item["key"]) not in rejudged
+                   and (scope is None or item["input"]["试剂清单号"] in scope)}
         print(f"[workbuddy review_pending] {len(records)}", flush=True)
 
     def review_confirmation_path(self, state: dict[str, Any]) -> Path:

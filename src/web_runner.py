@@ -33,6 +33,8 @@ from llm_providers import (
 )
 from dingtalk_notifier import (
     workbuddy_notification_issues,
+    workbuddy_unapproved_items,
+    review_queue_unapproved_items,
     build_task_result_message,
     dingtalk_notification_config,
     send_task_result_notification,
@@ -1031,16 +1033,25 @@ class AutomationJobManager:
         try:
             settings = load_settings()
             load_dotenv(ENV_PATH)
+            run_lines = current_run_lines((task_context or {}).get("run_log_path", "")) if action == "workbuddy_loop" else []
+            review_queue_data = task_context["review_queue"] if task_context and "review_queue" in task_context else review_queue_summary(self.root_dir, per_page=100)
+            batch_dir = ((settings or {}).get("workbuddy") or {}).get("batch_dir")
+            if action == "workbuddy_loop":
+                unapproved_items = workbuddy_unapproved_items(self.root_dir, run_lines, batch_dir=batch_dir)
+            elif action == "suggestions":
+                unapproved_items = review_queue_unapproved_items(review_queue_data)
+            else:
+                unapproved_items = None
             message = build_task_result_message(
                 action=action,
                 success=success,
                 started_at=(task_context or {}).get("started_at", self.started_at),
                 finished_at=(task_context or {}).get("finished_at", self.finished_at),
                 error=error,
-                workbuddy_issues=workbuddy_notification_issues(current_run_lines(
-                    (task_context or {}).get("run_log_path", ""))) if action == "workbuddy_loop" else None,
+                workbuddy_issues=workbuddy_notification_issues(run_lines) if action == "workbuddy_loop" else None,
+                unapproved_items=unapproved_items,
                 approval=task_context["approval"] if task_context and "approval" in task_context else approval_summary(self.root_dir),
-                review_queue=task_context["review_queue"] if task_context and "review_queue" in task_context else review_queue_summary(self.root_dir),
+                review_queue=review_queue_data,
                 stopped=bool(task_context and (task_context.get("control") or {}).get("state") == "stopped"),
                 stop_details={**(((task_context or {}).get("control") or {}).get("details") or {}),
                     "task_id": task_id or "", "phase": ((task_context or {}).get("control") or {}).get("phase", "")},
@@ -2017,7 +2028,10 @@ def memory_summary(
         "category_mappings": mapping["mappings"],
         "unmapped_rule_categories": mapping["unmapped_rule_categories"],
         "non_writable_rule_categories": mapping["non_writable_rule_categories"],
-        "preview": rows,
+        "preview": [
+            {**row, "erp_category": to_erp_property(row.get("final_category", ""), settings)}
+            for row in rows
+        ],
     }
 
 

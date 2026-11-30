@@ -948,6 +948,10 @@ class RuleEngine:
                     or RuleEngine._salt_like_name_blocks_auto_flammable(reagent_info)
                 ):
                     continue
+            elif rule.rule_id == "BUS-TOX-INH-H330-001":
+                # The workbook's "unless acute poison/reject" condition is
+                # resolved by the global priority after all hazards are collected.
+                pass
             elif condition not in {"", "any"}:
                 # Toxicity and flash-point conditions are evaluated from the thresholds sheet
                 # and the route-aware helpers below; their descriptive pattern is not evidence.

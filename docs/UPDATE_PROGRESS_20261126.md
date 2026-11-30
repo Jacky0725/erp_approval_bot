@@ -1,6 +1,6 @@
 # 项目更新与维护进度记录（2026-11-26）
 
-> **基准版本**：`1.0.0`（分支：`main`，最新代码提交 `f558158`，接续 `docs/UPDATE_PROGRESS_20261125.md`）
+> **基准版本**：`1.0.1`（分支：`main`，最新代码提交 `cef63ce`，接续 `docs/UPDATE_PROGRESS_20261125.md`）
 
 ---
 
@@ -14,6 +14,9 @@
 | 4 | `6e5e520` | 阶段 3 | 记录 20 条（105.8s）与 50 条（334.4s）脱敏全类别隔离验收结果 |
 | 5 | `aa2fb5c` | 阶段 4 | 用户确认 50 条分类均符合业务预期后，将本机 `config/settings.yaml` 切换为 `dispatch_mode: headless`（`auto_pass_enabled: false`），并重启本地 Web UI 生效 |
 | 6 | `f558158` | Web UI | 运行页 `/run` 新增当前投递模式徽标（`CodeBuddy CLI 无头模式` / `WorkBuddy 桌面客户端`），配置页 `/settings` 新增投递模式、无头模型、无头开关与无头自动通过开关并重启生效 |
+| 7 | `f237386` | 进度记录 | 整理当日阶段 1–4 与 Web UI 进度文档 |
+| 8 | `d277ba8` | 复审加固 | 修复无头启动门禁（P0）、业务字段 `type`/`desc`/`试剂清单号` 透传与提示词清洗（P1）、`TaskControl`/PID 恢复对齐（P1）、只读工具白名单/隔离 `cwd`/审计日志（P2）及 UI 设置校验 |
+| 9 | `cef63ce` | CI 修复 | 同步 `tests/test_workbuddy_discovery.py` 设置页标题选择器并补齐 `tests/test_workbuddy_headless.py` 调度用例的 `erp_write_backend` 隔离配置，修复远端 CI 全量测试 |
 
 ---
 
@@ -40,7 +43,9 @@
 | 字节码编译 | `python -m compileall -q src` | **已通过** |
 | 无头适配器与核心回归（含复审新增用例） | `python -m pytest -q tests/test_workbuddy_headless.py tests/test_workbuddy_flow.py tests/test_workbuddy_bridge.py tests/test_workbuddy_autopass.py tests/test_workbuddy_reconciliation.py tests/test_scheduler.py tests/test_packaged_runtime_defaults.py` | **已通过**（`224 passed`） |
 | 控制台请求回归测试 | `python -m pytest -q tests/test_dashboard_requests.py` | **已通过**（`2 passed`） |
-| 本地 Web UI 实时页面校验 | `f558158` 重启后校验 `GET /api/status`、`/run`、`/settings`（本次复审修复后需再次重启生效） | **已通过**（待重启加载最新修复） |
+| CI 失败项隔离复测（无 `.env`） | `python -m pytest -q tests/test_workbuddy_discovery.py tests/test_workbuddy_headless.py` | **已通过**（`33 passed`） |
+| GitHub Actions 远端全量 CI | Run `45771907532`（`main` @ `cef63ce`，`windows-latest` / Python 3.12，`compileall` + 全量 `pytest` + `pip check`） | **已通过**（`4m35s`，绿灯 `1/1`） |
+| 本地 Web UI 实时页面校验 | `f558158` 重启后校验 `GET /api/status`、`/run`、`/settings`（`d277ba8` 修复后需再次重启生效） | **已通过**（待重启加载最新修复） |
 | 真实 ERP 锁屏跑批与无头整单通过实测 | — | **未执行**（待实测验收） |
 
 ---
@@ -49,12 +54,12 @@
 
 - [x] 完成 50 条无头批次业务抽检确认与本机切换 `dispatch_mode: headless`。
 - [x] 重启本地 Web UI 进程，并在 `/run` 与 `/settings` 展示 CodeBuddy 无头模式状态与切换开关。
-- [x] 完成 CodeBuddy 无头链路复审 P0/P1/P2 缺陷修复与回归测试（`226 passed`）。
-- [ ] 重启本地 Web UI 进程，使复审修复生效。
+- [x] 完成 CodeBuddy 无头链路复审 P0/P1/P2 缺陷修复与回归测试（`d277ba8`）。
+- [x] 修复 CI 两项测试问题并推送 `main` 至远端，确认 GitHub Actions CI 全量通过（`cef63ce`，Run `45771907532`）。
+- [ ] 重启本地 Web UI 进程，使 `d277ba8` 复审修复生效。
 - [ ] 在真实 ERP 环境下（含锁屏状态）实测一次无头模式正式分类写入，验收端到端稳定性。
 - [ ] 无头分类写入验收无误后，按需在 `/settings` 开启 `无头模式允许整单自动通过` 并实测一次「审批结果」二级弹窗自动确认闭环。
 - [ ] 核对 `SJ202611240003` 当前 ERP 待办状态；若已手动通过则无需处理，若仍在待办可手工通过或备份后清理 `data/dingtalk_state.sqlite3` 中对应 `needs_review` 锁定记录。
-- [ ] 确认无误后推送本地 `main` 分支至远端。
 
 ---
 
@@ -68,9 +73,12 @@
   - [`src/approval_flow.py`](file:///d:/codex/reagent-approval-bot/src/approval_flow.py) 在重跑无头 `sending` 批次前无条件执行 `check_before_dispatch()`；[`src/workbuddy_bridge.py`](file:///d:/codex/reagent-approval-bot/src/workbuddy_bridge.py) 在无头 CLI 仍存活时禁止作废，并在 `load_results()` / `cleanup()` 补齐无头 `judgments_sha256` 校验与清理。
 - **P2 安全边界与观测加固**：强制只读工具白名单 `ALLOWED_HEADLESS_TOOLS` 与模型名校验；`execute_batch()` 和 `probe_auth()` 改用独立临时 `cwd` 并在 Windows 子进程附加 `CREATE_NO_WINDOW`；严格拦截非零退出码、在 `parse_cli_output()` 统一校验 `valid_basis()` 并改用 `JSONDecoder.raw_decode` 提取回退 JSON；增加 16 MiB 输出读取上限；修复 `workbuddy.headless.timeout_seconds` 优先级，并将 `subtype`/`duration_ms`/`num_turns`/`permission_denials_count` 写入审计日志。
 - **Web UI 设置校验与文案同步**：[`src/web_runner.py`](file:///d:/codex/reagent-approval-bot/src/web_runner.py) 复用 `workbuddy_headless` 辅助函数，并在 `_update_workbuddy_headless_settings()` 校验 `dispatch_mode` 枚举、模型名、启用前置依赖及 `auto_pass_enabled` 依赖；[`src/templates/partials/run.html`](file:///d:/codex/reagent-approval-bot/src/templates/partials/run.html) 同步修正无头模式执行说明；[`src/static/dashboard.js`](file:///d:/codex/reagent-approval-bot/src/static/dashboard.js) 保存设置后实时刷新 `#workbuddyHeadlessStatus`。
+- **CI 测试修复（`cef63ce`）**：同步 [`tests/test_workbuddy_discovery.py`](file:///d:/codex/reagent-approval-bot/tests/test_workbuddy_discovery.py) 中的设置区标题选择器为 `WorkBuddy / CodeBuddy 投递配置`，并在 [`tests/test_workbuddy_headless.py`](file:///d:/codex/reagent-approval-bot/tests/test_workbuddy_headless.py) 显式注入 `approval.erp_write_backend` 与隔离环境变量，消除无 `.env` CI 环境下的失败。
 - **验证结果**：
   - `node --check src/static/dashboard.js`：**已通过**
   - `python -m compileall -q src`：**已通过**
   - `python -m pytest -q tests/test_workbuddy_headless.py tests/test_workbuddy_flow.py tests/test_workbuddy_bridge.py tests/test_workbuddy_autopass.py tests/test_workbuddy_reconciliation.py tests/test_scheduler.py tests/test_packaged_runtime_defaults.py`：**已通过**（`224 passed`）
   - `python -m pytest -q tests/test_dashboard_requests.py`：**已通过**（`2 passed`）
-  - 真实 ERP + Windows 锁屏无头只读/写入实测：**未执行**（待实测验收；本地 Web UI 后台进程需重启以加载本次修复）
+  - `python -m pytest -q tests/test_workbuddy_discovery.py tests/test_workbuddy_headless.py`（清除 `ERP_WRITE_BACKEND`/`DRY_RUN`）：**已通过**（`33 passed`）
+  - GitHub Actions CI（Run `45771907532`，`cef63ce`）：**已通过**（`4m35s`）
+  - 真实 ERP + Windows 锁屏无头只读/写入实测：**未执行**（待实测验收；本地 Web UI 后台进程需重启以加载最新修复）

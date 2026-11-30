@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import tempfile
 import urllib.request
@@ -56,6 +57,262 @@ class DingTalkMessage:
     markdown: str
 
 
+WORKBUDDY_BATCH_ID_RE = re.compile(r"\b20\d{6}_\d{6}_[0-9a-f]{8}\b")
+
+UNAPPROVED_REASON_ORDER: tuple[tuple[str, str], ...] = (
+    ("cas_invalid", "CAS号错误或查无此号"),
+    ("cas_name_mismatch", "CAS号与试剂名称不符"),
+    ("name_invalid", "试剂名称残缺或疑似有误"),
+    ("duplicate_conflict", "同单重复试剂判定冲突"),
+    ("library_confirm", "试剂库待确认"),
+    ("erp_write_or_state", "ERP写入或状态异常"),
+    ("evidence_insufficient", "物性证据不足/需人工复核"),
+    ("other", "其他未审批原因"),
+)
+UNAPPROVED_REASON_LABELS: dict[str, str] = dict(UNAPPROVED_REASON_ORDER)
+
+
+def classify_unapproved_reason(
+    reason: str = "",
+    *,
+    error_code: str = "",
+    stage: str = "",
+    reason_code: str = "",
+) -> tuple[str, str]:
+    explicit = str(reason_code or "").strip().lower()
+    if explicit in UNAPPROVED_REASON_LABELS:
+        return explicit, UNAPPROVED_REASON_LABELS[explicit]
+
+    text = " ".join(str(reason or "").split())
+    lowered = text.lower()
+    code = str(error_code or "").strip().upper()
+    stage_text = str(stage or "").strip()
+
+    if any(kw in lowered for kw in (
+        "cas_name_mismatch", "cas与名称不符", "cas和名称不符", "cas号与名称不符",
+        "cas号与试剂名称不符", "cas与试剂名称不符", "cas不对应", "cas与名称不对应",
+        "cas号与名称不对应", "cas号与试剂名称不对应", "名称与cas不符", "名称与cas不对应",
+    )):
+        return "cas_name_mismatch", UNAPPROVED_REASON_LABELS["cas_name_mismatch"]
+    if any(kw in lowered for kw in (
+        "invalid_cas", "cas校验", "cas号校验", "cas格式", "cas号格式", "校验位错误",
+        "无效cas", "cas号无效", "cas号错误", "cas错误", "cas不存在", "cas号不存在",
+        "查无此cas", "未查到此cas",
+    )):
+        return "cas_invalid", UNAPPROVED_REASON_LABELS["cas_invalid"]
+    if code == "DUPLICATE_CATEGORY_CONFLICT" or "判定冲突" in text:
+        return "duplicate_conflict", UNAPPROVED_REASON_LABELS["duplicate_conflict"]
+    if code == "LIBRARY_CONFIRM" or any(kw in lowered for kw in ("试剂库尚未核对", "试剂库待确认", "需要修改确认")):
+        return "library_confirm", UNAPPROVED_REASON_LABELS["library_confirm"]
+    if stage_text == "名称核验" or any(kw in lowered for kw in (
+        "invalid_name", "名称残缺", "名称缺失", "命名不成立", "名称疑似",
+        "名称有误", "名称错误", "无法唯一确认物质身份", "身份无法可靠确认",
+    )):
+        return "name_invalid", UNAPPROVED_REASON_LABELS["name_invalid"]
+    if code in {"IDENTITY_CHANGED", "TASK_NOT_PENDING", "CATEGORY_MAPPING"} or any(kw in lowered for kw in (
+        "erp_write_verification", "写入失败", "不是待审批状态", "没有唯一 erp 映射", "明细身份",
+    )):
+        return "erp_write_or_state", UNAPPROVED_REASON_LABELS["erp_write_or_state"]
+    if code == "MODEL_UNRESOLVED" or any(kw in lowered for kw in (
+        "需人工复核", "证据不足", "缺少足够", "查询失败", "相似度不足", "置信度不足", "无法判定",
+    )):
+        return "evidence_insufficient", UNAPPROVED_REASON_LABELS["evidence_insufficient"]
+    return "other", UNAPPROVED_REASON_LABELS["other"]
+
+
+def workbuddy_unapproved_items(
+    root_dir: Path | str,
+    run_log_lines: list[str] | None = None,
+    *,
+    batch_dir: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    if not run_log_lines:
+        return []
+    batch_ids: list[str] = []
+    seen_batches: set[str] = set()
+    for line in run_log_lines:
+        for match in WORKBUDDY_BATCH_ID_RE.findall(str(line or "")):
+            if match not in seen_batches:
+                seen_batches.add(match)
+                batch_ids.append(match)
+    if not batch_ids:
+        return []
+
+    root = Path(root_dir)
+    if batch_dir:
+        candidate = Path(batch_dir)
+        batch_root = candidate if candidate.is_absolute() else root / candidate
+    else:
+        batch_root = root / "data" / "workbuddy"
+
+    ignored_batch_statuses = {
+        "superseded_failed",
+        "superseded_before_dispatch",
+        "operator_discarded_for_rejudgment",
+    }
+    collected: list[dict[str, Any]] = []
+    for batch_id in batch_ids:
+        state_path = batch_root / batch_id / "state.json"
+        if not state_path.exists():
+            continue
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(state, dict) or state.get("status") in ignored_batch_statuses:
+            continue
+        generate_library = bool(state.get("generate_library"))
+        for item in state.get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            item_input = item.get("input") or {}
+            status = str(item.get("status") or "").strip()
+            error_code = str(item.get("error_code") or "").strip()
+            library = item.get("library") or {}
+            library_status = str(library.get("status") or "").strip()
+            if status != "saved" or error_code:
+                result = item.get("result") or {}
+                reason = str(
+                    item.get("return_reason_detail")
+                    or item.get("detail")
+                    or result.get("判断依据")
+                    or item.get("error_message")
+                    or ""
+                ).strip()
+                collected.append({
+                    "list_number": str(item_input.get("试剂清单号") or item_input.get("清单号") or "").strip(),
+                    "sequence": str(item_input.get("序号") or "").strip(),
+                    "reagent_name": str(item_input.get("试剂名称") or "").strip(),
+                    "cas": str(item_input.get("CAS号") or "").strip(),
+                    "reason": reason,
+                    "error_code": error_code,
+                    "stage": str(item.get("stage") or "").strip(),
+                    "reason_code": str(item.get("return_reason_code") or "").strip(),
+                })
+            elif generate_library and library_status not in {"created_verified", "existing_unchanged"}:
+                collected.append({
+                    "list_number": str(item_input.get("试剂清单号") or item_input.get("清单号") or "").strip(),
+                    "sequence": str(item_input.get("序号") or "").strip(),
+                    "reagent_name": str(item_input.get("试剂名称") or "").strip(),
+                    "cas": str(item_input.get("CAS号") or "").strip(),
+                    "reason": str(library.get("detail") or library_status or "试剂库尚未核对完成").strip(),
+                    "error_code": "LIBRARY_CONFIRM",
+                    "stage": "生成试剂库",
+                    "reason_code": "library_confirm",
+                })
+    return collected
+
+
+def review_queue_unapproved_items(review_queue: dict[str, Any] | None) -> list[dict[str, Any]]:
+    preview = (review_queue or {}).get("preview") or []
+    items: list[dict[str, Any]] = []
+    for row in preview:
+        if not isinstance(row, dict):
+            continue
+        items.append({
+            "list_number": str(row.get("list_number") or "").strip(),
+            "sequence": str(row.get("sequence") or "").strip(),
+            "reagent_name": str(row.get("reagent_name") or "").strip(),
+            "cas": str(row.get("cas") or "").strip(),
+            "reason": str(row.get("reason") or row.get("reason_full") or "").strip(),
+            "error_code": str(row.get("error_code") or "").strip(),
+            "stage": str(row.get("stage") or "").strip(),
+            "reason_code": str(row.get("reason_code") or "").strip(),
+        })
+    return items
+
+
+def format_unapproved_items_summary(
+    items: list[dict[str, Any]] | None,
+    *,
+    max_lists: int = 8,
+    max_items_per_group: int = 8,
+    max_chars: int = 1800,
+) -> list[str]:
+    if not items:
+        return []
+
+    deduped: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, str, str]] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        list_number = str(item.get("list_number") or "").strip() or "未标注清单"
+        sequence = str(item.get("sequence") or "").strip()
+        reagent_name = str(item.get("reagent_name") or "").strip()
+        cas = str(item.get("cas") or "").strip()
+        if cas == "-":
+            cas = ""
+        key = (list_number, sequence, reagent_name, cas)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        code, label = classify_unapproved_reason(
+            str(item.get("reason") or ""),
+            error_code=str(item.get("error_code") or ""),
+            stage=str(item.get("stage") or ""),
+            reason_code=str(item.get("reason_code") or ""),
+        )
+        deduped.append({
+            "list_number": list_number,
+            "sequence": sequence,
+            "reagent_name": reagent_name or "未命名试剂",
+            "cas": cas,
+            "reason_code": code,
+            "reason_label": label,
+        })
+
+    if not deduped:
+        return []
+
+    by_list: dict[str, list[dict[str, Any]]] = {}
+    for entry in deduped:
+        by_list.setdefault(entry["list_number"], []).append(entry)
+
+    order_index = {code: idx for idx, (code, _) in enumerate(UNAPPROVED_REASON_ORDER)}
+    lines = [f"\n**未审批/异常试剂归类汇总：共 {len(deduped)} 条（{len(by_list)} 张清单）**"]
+    used_chars = len(lines[0])
+    truncated = False
+
+    for list_idx, (list_number, list_items) in enumerate(by_list.items()):
+        if list_idx >= max_lists:
+            truncated = True
+            break
+        header = f"- **{list_number}**（{len(list_items)} 条）"
+        if used_chars + len(header) > max_chars:
+            truncated = True
+            break
+        lines.append(header)
+        used_chars += len(header) + 1
+
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for entry in list_items:
+            grouped.setdefault(entry["reason_code"], []).append(entry)
+        sorted_codes = sorted(grouped.keys(), key=lambda c: order_index.get(c, 999))
+
+        for code in sorted_codes:
+            group_items = grouped[code]
+            label = UNAPPROVED_REASON_LABELS.get(code, "其他未审批原因")
+            formatted_names: list[str] = []
+            for entry in group_items[:max_items_per_group]:
+                seq_part = f"序号{entry['sequence']} " if entry["sequence"] else ""
+                cas_part = f"(CAS:{entry['cas']})" if entry["cas"] else ""
+                formatted_names.append(f"{seq_part}{truncate(entry['reagent_name'], 36)}{cas_part}")
+            suffix = f" 等共 {len(group_items)} 条" if len(group_items) > max_items_per_group else ""
+            bullet = f"  - {label}（{len(group_items)} 条）：{'；'.join(formatted_names)}{suffix}"
+            if used_chars + len(bullet) > max_chars:
+                truncated = True
+                break
+            lines.append(bullet)
+            used_chars += len(bullet) + 1
+        if truncated:
+            break
+
+    if truncated:
+        lines.append("- 其余未审批明细请查看 Web UI 复核队列或任务日志。")
+    return lines
+
+
 def workbuddy_notification_issues(lines: list[str]) -> list[str]:
     prefix = "[workbuddy auto_pass] "
     return list(dict.fromkeys(line[len(prefix):].strip() for line in lines
@@ -74,6 +331,7 @@ def build_task_result_message(
     stopped: bool = False,
     stop_details: dict[str, Any] | None = None,
     workbuddy_issues: list[str] | None = None,
+    unapproved_items: list[dict[str, Any]] | None = None,
 ) -> DingTalkMessage:
     action_label = action_labels().get(action, action or "自动化任务")
     status = "已人工停止" if stopped else "成功" if success else "失败"
@@ -105,6 +363,8 @@ def build_task_result_message(
             lines.append(f"- {truncate(' '.join(issue.split()), 240)}")
         if len(workbuddy_issues) > 10:
             lines.append("- 其余原因请查看 Web UI 任务日志。")
+    if not stopped and unapproved_items:
+        lines.extend(format_unapproved_items_summary(unapproved_items))
     if stopped:
         lines.append("- 已保存结果不会撤销，未完成记录已保留。")
         if (stop_details or {}).get("task_id"):

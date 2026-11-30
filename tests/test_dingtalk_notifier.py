@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
@@ -11,6 +12,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from dingtalk_notifier import (  # noqa: E402
     workbuddy_notification_issues,
+    workbuddy_unapproved_items,
+    classify_unapproved_reason,
+    format_unapproved_items_summary,
     build_task_result_message,
     dingtalk_notification_config,
     save_stream_binding,
@@ -145,6 +149,119 @@ class DingTalkNotifierTests(unittest.TestCase):
             self.assertEqual(payload["markdown"]["title"], message.title)
             self.assertEqual(payload["markdown"]["text"], message.markdown)
             self.assertTrue(payload["at"]["isAtAll"])
+
+    def test_classify_unapproved_reason_covers_key_buckets(self) -> None:
+        self.assertEqual(classify_unapproved_reason("CAS号校验位错误")[0], "cas_invalid")
+        self.assertEqual(classify_unapproved_reason("CAS号与试剂名称不符，该CAS对应乙醇")[0], "cas_name_mismatch")
+        self.assertEqual(classify_unapproved_reason("命名不成立，无法唯一确认物质身份", error_code="MODEL_UNRESOLVED")[0], "name_invalid")
+        self.assertEqual(classify_unapproved_reason("同单重复试剂判定冲突", error_code="DUPLICATE_CATEGORY_CONFLICT")[0], "duplicate_conflict")
+        self.assertEqual(classify_unapproved_reason("需要修改确认", error_code="LIBRARY_CONFIRM")[0], "library_confirm")
+        self.assertEqual(classify_unapproved_reason("缺少足够可信的物性证据", error_code="MODEL_UNRESOLVED")[0], "evidence_insufficient")
+        self.assertEqual(classify_unapproved_reason("anything", reason_code="cas_name_mismatch")[0], "cas_name_mismatch")
+
+    def test_format_unapproved_items_groups_by_list_and_similar_reason(self) -> None:
+        items = [
+            {"list_number": "SJ001", "sequence": "5", "reagent_name": "3,3-三甲基-1-丙炔", "cas": "", "reason": "按有机命名不成立，无法唯一确认物质身份"},
+            {"list_number": "SJ001", "sequence": "11", "reagent_name": "4-苯基异丁炔", "cas": "", "reason": "名称残缺无法确认"},
+            {"list_number": "SJ001", "sequence": "11", "reagent_name": "4-苯基异丁炔", "cas": "", "reason": "名称残缺无法确认"},
+            {"list_number": "SJ001", "sequence": "35", "reagent_name": "甲醇", "cas": "64-17-5", "reason": "CAS号与试剂名称不符"},
+            {"list_number": "SJ002", "sequence": "2", "reagent_name": "乙酸乙酯", "cas": "141-78-9", "reason": "CAS号错误"},
+        ]
+        summary = "\n".join(format_unapproved_items_summary(items))
+        self.assertIn("共 4 条（2 张清单）", summary)
+        self.assertIn("- **SJ001**（3 条）", summary)
+        self.assertIn("CAS号与试剂名称不符（1 条）：序号35 甲醇(CAS:64-17-5)", summary)
+        self.assertIn("试剂名称残缺或疑似有误（2 条）：序号5 3,3-三甲基-1-丙炔；序号11 4-苯基异丁炔", summary)
+        self.assertIn("- **SJ002**（1 条）", summary)
+        self.assertIn("CAS号错误或查无此号（1 条）：序号2 乙酸乙酯(CAS:141-78-9)", summary)
+
+    def test_workbuddy_unapproved_items_only_reads_current_run_batches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            active_batch = root / "data" / "workbuddy" / "20261130_103710_102d54ce"
+            stale_batch = root / "data" / "workbuddy" / "20261120_090000_deadbeef"
+            active_batch.mkdir(parents=True)
+            stale_batch.mkdir(parents=True)
+            (active_batch / "state.json").write_text(json.dumps({
+                "batch_id": "20261130_103710_102d54ce",
+                "status": "review_pending",
+                "items": [
+                    {
+                        "status": "saved",
+                        "input": {"试剂清单号": "SJ202611300001", "序号": "1", "试剂名称": "乙醇", "CAS号": "64-17-5"},
+                    },
+                    {
+                        "status": "review",
+                        "stage": "判定",
+                        "error_code": "MODEL_UNRESOLVED",
+                        "detail": "名称残缺无法确认",
+                        "input": {"试剂清单号": "SJ202611300001", "序号": "73", "试剂名称": "1-烯基高哌啶-2-酮", "CAS号": ""},
+                    },
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+            (stale_batch / "state.json").write_text(json.dumps({
+                "batch_id": "20261120_090000_deadbeef",
+                "status": "review_pending",
+                "items": [
+                    {
+                        "status": "review",
+                        "error_code": "MODEL_UNRESOLVED",
+                        "detail": "旧批次",
+                        "input": {"试剂清单号": "SJ202611200001", "序号": "1", "试剂名称": "旧试剂", "CAS号": ""},
+                    },
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            items = workbuddy_unapproved_items(
+                root,
+                ["[workbuddy progress] 批次 20261130_103710_102d54ce：准备处理"],
+            )
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["reagent_name"], "1-烯基高哌啶-2-酮")
+            self.assertEqual(items[0]["list_number"], "SJ202611300001")
+
+    def test_web_runner_notification_includes_grouped_workbuddy_unapproved_items(self) -> None:
+        from web_runner import AutomationJobManager
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            batch_dir = root / "data" / "workbuddy" / "20261130_103710_102d54ce"
+            batch_dir.mkdir(parents=True)
+            (batch_dir / "state.json").write_text(json.dumps({
+                "batch_id": "20261130_103710_102d54ce",
+                "status": "review_pending",
+                "items": [
+                    {
+                        "status": "review",
+                        "stage": "判定",
+                        "error_code": "MODEL_UNRESOLVED",
+                        "detail": "按有机命名不成立，无法唯一确认物质身份",
+                        "input": {"试剂清单号": "SJ202611270002", "序号": "5", "试剂名称": "3,3-三甲基-1-丙炔", "CAS号": ""},
+                    },
+                    {
+                        "status": "review",
+                        "stage": "判定",
+                        "error_code": "MODEL_UNRESOLVED",
+                        "detail": "名称残缺，无法唯一确认物质身份",
+                        "input": {"试剂清单号": "SJ202611270002", "序号": "11", "试剂名称": "4-苯基异丁炔", "CAS号": ""},
+                    },
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+            log = root / "run.log"
+            log.write_text("[workbuddy progress] 批次 20261130_103710_102d54ce：准备处理\n", encoding="utf-8")
+            manager = AutomationJobManager(root_dir=root)
+            with patch("web_runner.load_settings", return_value={}), \
+                 patch("web_runner.load_dotenv"), \
+                 patch("web_runner.DingTalkState") as state, \
+                 patch("web_runner.send_task_result_notification", return_value={"sent": True}) as send:
+                state.return_value.load_target.return_value = {"open_conversation_id": "group-1"}
+                manager._notify_task_result(action="workbuddy_loop", success=True, error="", task_context={
+                    "task_id": "task-grouped", "approval": {}, "review_queue": {}, "run_log_path": str(log),
+                })
+                markdown = send.call_args.args[1].markdown
+                self.assertIn("未审批/异常试剂归类汇总：共 2 条（1 张清单）", markdown)
+                self.assertIn("SJ202611270002", markdown)
+                self.assertIn("试剂名称残缺或疑似有误（2 条）", markdown)
+                self.assertIn("序号5 3,3-三甲基-1-丙炔；序号11 4-苯基异丁炔", markdown)
 
 
 if __name__ == "__main__":

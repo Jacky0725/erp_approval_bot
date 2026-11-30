@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -814,6 +815,23 @@ class WebReviewConfirmationTest(unittest.TestCase):
 
             self.assertTrue(result["updated"])
             self.assertEqual(result["record"]["final_category"], "易燃类")
+
+    def test_memory_summary_exposes_erp_category_without_changing_memory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            memory = ReagentMemory.from_settings({}, root)
+            for name, category in (("样本A", "易燃液体"), ("样本B", "不建议接收类"), ("样本C", "不建议接受类")):
+                memory.add_record(raw_name=name, final_category=category, confidence=0.9)
+                # Recreate historical values that bypassed current insert normalization.
+                with closing(memory._connect()) as conn:
+                    with conn:
+                        conn.execute("UPDATE reagent_memory SET final_category=? WHERE raw_name=?", (category, name))
+
+            for name, expected in (("样本A", "易燃类"), ("样本B", "拒收类"), ("样本C", "拒收类")):
+                row = memory_summary(query=name, root_dir=root)["preview"][0]
+                self.assertEqual(row["erp_category"], expected)
+                self.assertNotEqual(row["final_category"], expected)
+                self.assertEqual(memory.find_by_id(row["id"])["final_category"], row["final_category"])
 
     def test_update_memory_record_reusable_clears_blocking_flags(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

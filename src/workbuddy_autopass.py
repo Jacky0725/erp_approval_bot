@@ -9,6 +9,7 @@ from typing import Any
 from category_mapper import erp_property_options
 from task_control import SafeStop, TaskControl, checkpoint
 from workbuddy_consistency import conflicting_groups
+from workbuddy_bridge import rejudged_review_keys
 
 
 def todo_numbers(records: list[dict[str, Any]]) -> set[str]:
@@ -65,8 +66,11 @@ class WorkBuddyAutoPass:
                 raise
             except Exception as error:
                 return f"试剂库重新核对未通过：{error}"
-        for batch in self.bridge.batches():
-            items = [item for item in batch["items"] if item["input"]["试剂清单号"] == number]
+        batches = self.bridge.batches()
+        rejudged = rejudged_review_keys(batches)
+        for batch in batches:
+            items = [item for item in batch["items"] if item["input"]["试剂清单号"] == number
+                     and (batch.get("batch_id"), item.get("key")) not in rejudged]
             if not items or batch["status"] in {"superseded_failed", "superseded_before_dispatch", "operator_discarded_for_rejudgment"}:
                 continue
             if batch.get("operator_stop_task") or batch["status"] not in {"completed", "review_pending"}:

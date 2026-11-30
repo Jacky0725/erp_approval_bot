@@ -64,6 +64,7 @@ class CategoryMapperTest(unittest.TestCase):
 
         self.assertEqual(to_erp_property("易燃液体", settings), "易燃类")
         self.assertEqual(to_erp_property("强反应性", settings), "强反应")
+        self.assertEqual(to_erp_property("不建议接受类", {"reagent": {"physicochemical_property_options": ["拒收类"]}}), "拒收类")
 
     def test_erp_property_can_map_back_to_rule_category(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -82,6 +82,31 @@ cas:
     - AgDDTC
     - Silver diethyldithiocarbamate
 aliases:
+  三甲沙林:
+    standard_name: 三甲沙林
+    english_name: Trioxsalen
+    cas: 3902-71-4
+    source_url: https://www.sigmaaldrich.cn/CN/zh/product/sigma/t6137
+    identity_verified: true
+    drug_dictionary_match: true
+    source: verified_supplier_and_pubchem_20261130
+    corroborating_url: https://pubchem.ncbi.nlm.nih.gov/compound/5585
+  Trioxsalen:
+    standard_name: 三甲沙林
+    english_name: Trioxsalen
+    cas: 3902-71-4
+    source_url: https://www.sigmaaldrich.cn/CN/zh/product/sigma/t6137
+    identity_verified: true
+    drug_dictionary_match: true
+    source: verified_supplier_and_pubchem_20261130
+  4,5′,8-三甲基补骨脂素:
+    standard_name: 三甲沙林
+    english_name: Trioxsalen
+    cas: 3902-71-4
+    source_url: https://www.sigmaaldrich.cn/CN/zh/product/sigma/t6137
+    identity_verified: true
+    drug_dictionary_match: true
+    source: verified_supplier_and_pubchem_20261130
   乙醇: 乙醇
   无水乙醇: 乙醇
   酒精: 乙醇

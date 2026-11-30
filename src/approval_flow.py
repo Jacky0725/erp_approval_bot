@@ -17,6 +17,7 @@ from approval_batch_state import MultiPageWriteState, normalize_write_result
 from approval_suggestion_metrics import format_suggestion_summary, summarize_approval_suggestions, write_skip_reason
 from approval_writer import ApprovalWriter
 from audit_logger import AuditLogger
+from aqueous_solution import aqueous_solute, concentration_acid_identity, concentration_sensitive
 from category_mapper import erp_property_options, is_non_writable_rule_category, to_erp_property
 from chemical_searcher import ChemicalSearcher
 from enrichment_metrics import EnrichmentMetrics
@@ -25,7 +26,7 @@ from erp_api_discovery import ApiDiscoveryAnalyzer, ApiDiscoveryRecorder, ErpApi
 from llm_extractor import LlmExtractor
 from name_normalizer import NameNormalizer
 from non_reagent_classifier import NonReagentClassifier
-from reagent_name_rules import UNKNOWN_CATEGORY, is_amino_acid_family_label, unknown_reagent_name_reason
+from reagent_name_rules import UNKNOWN_CATEGORY, is_amino_acid_family_label, name_identity_hold_reason, unknown_reagent_name_reason
 from reagent_data_minimizer import minimize_reagent_record
 from reagent_memory import ReagentMemory
 from rule_engine import NORMAL_CATEGORY, RuleEngine
@@ -320,6 +321,7 @@ class ApprovalFlowMixin:
                             print(
                                 f"[workbuddy] 批次 {state['batch_id']}：无头 CLI 完成"
                                 f"（turns={headless_meta.get('num_turns')}, ms={headless_meta.get('duration_ms')}, "
+                                f"reads={headless_meta.get('read_completed_count', 0)}, "
                                 f"denials={headless_meta.get('permission_denials_count', 0)}）。",
                                 flush=True,
                             )
@@ -337,7 +339,7 @@ class ApprovalFlowMixin:
                             "validation_seconds": round(time.monotonic() - validation_started, 3),
                         }
                         if headless_meta:
-                            for key in ("subtype", "duration_ms", "num_turns", "permission_denials_count"):
+                            for key in ("subtype", "duration_ms", "num_turns", "permission_denials_count", "read_completed_count", "rules_sha_observed"):
                                 if key in headless_meta:
                                     audit_event[key] = headless_meta[key]
                         bridge.audit.info(json.dumps(audit_event, ensure_ascii=False))
@@ -1499,6 +1501,28 @@ class ApprovalFlowMixin:
                 progress = f"page {page_label} {progress}"
             stage_logger.event(f"Processing reagent {progress}: {reagent_name} / {cas}")
 
+            name_hold_reason = name_identity_hold_reason(reagent_name)
+            if name_hold_reason:
+                suggestion = self.unknown_reagent_suggestion(reagent, name_hold_reason)
+                suggestion["最终建议类别"] = ""
+                suggestion["命中类别"] = []
+                suggestion["大模型候选类别"] = []
+                suggestion["置信度"] = 0.0
+                suggestion["需人工复核"] = True
+                suggestion["名称需人工复核"] = True
+                suggestion["查询需人工"] = True
+                suggestion["名称标准化置信度"] = 0.0
+                suggestion["资料可信度"] = 0.0
+                suggestion["查询相关性通过"] = False
+                suggestion["证据质量"] = "name_identity_hold"
+                suggestion["查询来源"] = "name_identity_hold"
+                suggestion["明确未知名称规则命中"] = False
+                suggestion["unknown_name_rule"] = False
+                suggestions_by_index[index] = suggestion
+                self.add_manual_review_item(reagent, {}, reason=name_hold_reason)
+                print(f"[name_hold] {reagent.get('序号', '')} {reagent_name}: {name_hold_reason}")
+                continue
+
             unknown_reason = unknown_reagent_name_reason(
                 reagent_name,
                 reagent.get("\u89c4\u683c", ""),
@@ -1906,12 +1930,15 @@ class ApprovalFlowMixin:
         # unusable ERP name, never a conflict resolver for a usable one.
         name_unusable = bool(unknown_reagent_name_reason(raw_name, cleaned_name, standard_name))
         if not name_unusable:
+            aqueous_component = aqueous_solute(raw_name)
+            if aqueous_component and concentration_sensitive(aqueous_component):
+                return None
             name_match = memory.lookup(
                 standard_name=standard_name,
                 cleaned_name=cleaned_name,
                 raw_name=raw_name,
             )
-            if name_match:
+            if name_match and not aqueous_component:
                 return name_match
 
             # A plainly named aqueous solution may reuse a verified pure
@@ -1921,16 +1948,16 @@ class ApprovalFlowMixin:
             # a second component.  The flag is retained on the returned row so
             # the approval detail can disclose that the category came from the
             # pure-component record.
-            primary_component = cls.memory_solution_primary_component(
-                raw_name, standard_name, cleaned_name
-            )
+            primary_component = cls.memory_solution_primary_component(raw_name)
             if primary_component:
                 pure_match = memory.lookup(
                     raw_name=primary_component,
                     standard_name=primary_component,
                     cleaned_name=primary_component,
                 )
-                if pure_match and str(pure_match.get("source") or "").strip().lower() == "verified_erp_write":
+                if (pure_match
+                        and str(pure_match.get("source") or "").strip().lower() == "verified_erp_write"
+                        and not re.search(r"溶液|分散液|悬浊液|[%％]|solution", str(pure_match.get("raw_name") or ""), re.I)):
                     matched = dict(pure_match)
                     matched["_memory_solution_reuse"] = True
                     matched["_memory_solution_primary_component"] = primary_component
@@ -1952,20 +1979,8 @@ class ApprovalFlowMixin:
         policy and must remain visible to the caller rather than silently
         broadening ordinary name matching.
         """
-        for value in names:
-            compact = re.sub(r"[\s\u200b\u200c\u200d\ufeff]+", "", str(value or ""))
-            match = re.fullmatch(
-                r"(?P<component>.+?)(?:[（(]?(?:\d+(?:\.\d+)?%|\d+(?:\.\d+)?(?:mol/l|mol\s*/\s*l|m))[）)]?)?水溶(?:液)?",
-                compact,
-                flags=re.IGNORECASE,
-            )
-            if not match:
-                continue
-            component = str(match.group("component") or "").strip("-_（）() ")
-            if not component or any(token in component for token in ("、", "+", "和", "与", "/", "乙醇", "甲醇", "丙酮")):
-                continue
-            return component
-        return ""
+        component = aqueous_solute(names[0]) if names else ""
+        return component if component and not concentration_sensitive(component) else ""
 
     def queue_manual_review_if_suggestion_requires_it(
         self,
@@ -2592,6 +2607,15 @@ class ApprovalFlowMixin:
         reagent_name = reagent.get("\u8bd5\u5242\u540d\u79f0", "").strip()
         search_result = item["search_result"]
         print(f"[parallel llm] START {item['progress']} {reagent_name}")
+        solute = aqueous_solute(reagent_name)
+        if not solute and search_result.get("composition_complete"):
+            components = search_result.get("mixture_components") or []
+            water = [c for c in components if c.get("cas") == "7732-18-5" or str(c.get("name", "")).lower() in {"水", "water"}]
+            non_water = [c for c in components if c not in water]
+            if water and len(non_water) == 1:
+                solute = str(non_water[0].get("name") or "").strip()
+        if solute and not concentration_sensitive(solute):
+            return self.classify_aqueous_by_pure_component(item, rule_engine, solute)
         skip_llm = self.search_result_should_skip_llm(search_result, item.get("name_result") or {}, reagent_name)
         # In batch-advice mode, a missing web result is exactly when an
         # advisory-only model opinion is useful.  It never supplies formal web
@@ -2721,7 +2745,12 @@ class ApprovalFlowMixin:
             extracted["llm_rule_matched_rule"] = search_result.get("llm_rule_matched_rule", "")
             extracted["llm_rule_must_manual_review"] = search_result.get("llm_rule_must_manual_review", True)
         component_categories: list[str] = []
+        aqueous_component = aqueous_solute(reagent_name)
         for component_result in search_result.get("component_results", []) or []:
+            if (aqueous_component and concentration_sensitive(aqueous_component)
+                    and concentration_acid_identity(str(component_result.get("name") or ""))
+                    == concentration_acid_identity(aqueous_component)):
+                continue
             component_info = {
                 "reagent_name": component_result.get("name", ""),
                 "name": component_result.get("name", ""),
@@ -3311,6 +3340,80 @@ class ApprovalFlowMixin:
                 or re.search(r"[+/、，,;；]|(?:与|和|混合|复合|配方|试剂盒|商品|助剂|添加剂)", working)):
             return None
         return {"raw_name": raw, "primary_component": working, "modifiers": "、".join(modifiers)}
+
+    def classify_aqueous_by_pure_component(
+        self, item: dict[str, Any], rule_engine: RuleEngine, solute: str,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        original = item["search_result"]
+        searcher = getattr(self, "_run_chemical_searcher", None)
+        if searcher is None:
+            searcher = ChemicalSearcher(settings=self.settings, root_dir=getattr(self, "root_dir", None))
+            self._run_chemical_searcher = searcher
+        try:
+            pure_search = searcher.search(solute, cas="")
+        except Exception as error:
+            pure_search = self.search_failure_result({"试剂名称": solute}, str(error))
+        pure_item = dict(item)
+        pure_item["reagent"] = {**item["reagent"], "试剂名称": solute, "CAS号": ""}
+        pure_item["search_result"] = pure_search
+        pure_item["search_name"] = solute
+        pure_item["search_cas"] = ""
+        pure_item["name_result"] = {"raw_name": solute, "standard_name": solute, "cleaned_name": solute}
+        extracted, decision = self.extract_and_classify_worker(pure_item, rule_engine)
+        decision = dict(decision)
+        pure_search = pure_item["search_result"]
+        identity_confirmed = str(pure_search.get("identity_status") or "") in {
+            "verified", "cas_verified", "name_verified", "name_verified_pubchem", "verified_by_enrichment",
+        } or pure_search.get("v1_no_web_evidence_policy") == "local_name_rule"
+        if pure_search.get("is_mixture"):
+            identity_confirmed = False
+        if not identity_confirmed:
+            decision["need_manual_review"] = True
+            decision["reason"] = f"{decision.get('reason', '')} 水溶液的纯品身份或分类依据尚未确认。"
+        listed_solutes = [
+            c for c in original.get("mixture_components", []) or []
+            if c.get("cas") != "7732-18-5" and str(c.get("name", "")).lower() not in {"水", "water"}
+        ]
+        if len(listed_solutes) > 1 and not original.get("composition_complete"):
+            decision["need_manual_review"] = True
+            decision["reason"] = f"{decision.get('reason', '')} 来源还列出其他组分，完整组成尚未确认。"
+        candidates = [str(decision.get("final_category") or "")]
+        for component in original.get("component_results", []) or []:
+            if (component.get("need_manual_review", True)
+                    or str(component.get("identity_status") or "") not in {"verified", "cas_verified", "name_verified"}):
+                continue
+            result = rule_engine.classify({
+                "reagent_name": component.get("name", ""),
+                "evidence": component.get("raw_text", ""),
+                "allow_default_normal": False,
+            })
+            if not result.get("need_manual_review", True):
+                candidates.append(str(result.get("final_category") or ""))
+                if rule_engine.highest_priority_category(
+                    [str(decision.get("final_category") or ""), str(result.get("final_category") or "")]
+                ) == result.get("final_category"):
+                    decision = {
+                        **result,
+                        "need_manual_review": bool(decision.get("need_manual_review", True)),
+                        "reason": f"{decision.get('reason', '')} 其他已确认组分：{result.get('reason', '')}",
+                    }
+        selected = rule_engine.highest_priority_category(candidates)
+        if selected:
+            decision["final_category"] = selected
+            decision["matched_categories"] = list(dict.fromkeys(c for c in candidates if c))
+        decision["reason"] = (
+            f"按水溶液业务规则，以纯品“{solute}”判定，并比较其他已确认组分。"
+            f" {decision.get('reason') or ''}"
+        )
+        item["search_result"] = {
+            **pure_search, "aqueous_pure_component": solute,
+            "primary_component": solute,
+            "primary_component_rule_ids": list(decision.get("matched_rule_ids") or []),
+            "aqueous_original_name": item["reagent"]["试剂名称"],
+            "aqueous_original_source": original.get("url", ""),
+            "aqueous_component_categories": candidates,
+        }
+        return extracted, decision
 
     def v1_primary_component_classification(
         self,
@@ -5146,6 +5249,8 @@ class ApprovalFlowMixin:
             "混合物判定依据": search_result.get("mixture_classification_basis") or "",
             "混合物最终类别": search_result.get("mixture_selected_category") or "",
             "主成分": search_result.get("primary_component") or "",
+            "水溶液纯品判定": search_result.get("aqueous_pure_component") or "",
+            "水溶液原始名称": search_result.get("aqueous_original_name") or "",
             "主成分修饰": search_result.get("primary_component_modifiers") or "",
             "主成分规则ID": ", ".join(search_result.get("primary_component_rule_ids") or []),
             "主成分是否被危险证据覆盖": bool(search_result.get("primary_component_hazard_overridden")),
