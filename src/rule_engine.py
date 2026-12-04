@@ -184,6 +184,8 @@ class RuleEngine:
                 "cas": str(row.get("cas", "")).strip(),
                 "source": str(row.get("source", "")).strip(),
                 "confidence": str(row.get("confidence", "")).strip(),
+                "drug_dictionary_match": str(row.get("drug_dictionary_match", "")).strip().lower()
+                in {"true", "1", "yes"},
             }
             for _, row in aliases_raw.iterrows()
             if str(row.get("alias", "")).strip()
@@ -768,6 +770,15 @@ class RuleEngine:
             "need_manual_review": True,
         }
 
+    @staticmethod
+    def _is_drug_dictionary_alias(alias: dict[str, Any]) -> bool:
+        source = str(alias.get("source") or "").strip()
+        # A chemical identity URL is not evidence of drug-dictionary scope.
+        return bool(source) and (
+            alias.get("drug_dictionary_match") is True
+            or source in {"药品名称词典示例", "药品名称词典", "INN", "药典通用名", "药品数据库"}
+        )
+
     def _apply_structured_alias(self, reagent_info: dict[str, Any]) -> dict[str, Any]:
         if not self.aliases:
             return reagent_info
@@ -871,7 +882,9 @@ class RuleEngine:
             return [f"{rule.rule_id}:名称"] if any(name in target for name in self._normalized_name_values(reagent_info)) else []
         if str(rule.match_type or "").strip().lower() == "dictionary":
             names = self._normalized_name_values(reagent_info)
-            hits = [name for name in names if name in self.aliases]
+            hits = [name for name in names if name in self.aliases
+                    and (rule.rule_id != "BUS-NOR-DRUG-DICT-001"
+                         or self._is_drug_dictionary_alias(self.aliases[name]))]
             return [f"{rule.rule_id}:alias:{name}" for name in hits]
         if rule.rule_id == "BUS-HMT-TIN-NAME-001" and not self._identified_tin_name(reagent_info):
             return []
@@ -892,7 +905,16 @@ class RuleEngine:
             elif match_type == "regex":
                 try:
                     raw_scoped_text = RuleEngine._raw_scoped_text(reagent_info, rule.field_scope)
-                    regex_matches = list(re.finditer(pattern, raw_scoped_text, flags=re.I))
+                    name_fields = ("name", "reagent_name", "chemical_name", "standard_name", "cleaned_name", "english_name")
+                    scopes = {scope.strip().lower() for scope in rule.field_scope}
+                    # Anchored identity patterns apply to each name separately,
+                    # not to a concatenation of the ERP name and its aliases.
+                    if scopes and scopes <= set(name_fields):
+                        fields = name_fields if "name" in scopes else tuple(key for key in name_fields if key in scopes)
+                        texts = list(dict.fromkeys(str(reagent_info[key]) for key in fields if reagent_info.get(key)))
+                    else:
+                        texts = [raw_scoped_text]
+                    regex_matches = [match for value in texts for match in re.finditer(pattern, value, flags=re.I)]
                     if rule.category == IRRITANT_CATEGORY:
                         normalized_raw_scoped_text = RuleEngine._normalize_text(raw_scoped_text)
                         matched = any(

@@ -89,6 +89,44 @@ class StructuredRulesTest(unittest.TestCase):
         self.assertEqual(result["standard_name"], "乙酰水杨酸")
         self.assertEqual(result["cas"], "123-45-6")
 
+    def test_identity_alias_is_not_drug_dictionary_evidence(self) -> None:
+        for name in ("乙酸", "醋酸", "acetic acid", "AcOH"):
+            with self.subTest(name=name):
+                result = self.engine.classify({"reagent_name": name, "text": name})
+                self.assertEqual(result["final_category"], "常规酸")
+                self.assertIn("BUS-ACID-ACETIC-001", result["matched_rule_ids"])
+                self.assertNotIn("BUS-NOR-DRUG-DICT-001", result["matched_rule_ids"])
+        for name in ("乙醇", "甲醇", "丙酮", "氢氧化钠"):
+            with self.subTest(name=name):
+                result = self.engine.classify({"reagent_name": name, "ordinary_evidence_complete": True})
+                self.assertNotIn("BUS-NOR-DRUG-DICT-001", result.get("matched_rule_ids", []))
+        alias = self.engine._apply_structured_alias({"reagent_name": "醋酸"})
+        self.assertEqual(alias["standard_name"], "乙酸")
+        self.assertEqual(alias["cas"], "64-19-7")
+
+    def test_drug_dictionary_requires_explicit_scope_and_source(self) -> None:
+        from copy import deepcopy
+
+        engine = deepcopy(self.engine)
+        name = "仅用于测试的词典名称"
+        normalized = engine._normalize_text(name)
+        engine.aliases[normalized] = {
+            "standard_name": name, "source": "https://example.invalid/chemical",
+            "drug_dictionary_match": False,
+        }
+        rule = next(rule for rule in engine.rules if rule.rule_id == "BUS-NOR-DRUG-DICT-001")
+        self.assertFalse(engine._structured_rule_hits(rule, {"reagent_name": name}))
+        engine.aliases[normalized]["drug_dictionary_match"] = "true"
+        self.assertFalse(engine._structured_rule_hits(rule, {"reagent_name": name}))
+        engine.aliases[normalized]["drug_dictionary_match"] = True
+        self.assertTrue(engine._structured_rule_hits(rule, {"reagent_name": name}))
+        engine.aliases[normalized]["source"] = ""
+        self.assertFalse(engine._structured_rule_hits(rule, {"reagent_name": name}))
+        engine.aliases[normalized]["source"] = "药品名称词典示例"
+        engine.aliases[normalized]["drug_dictionary_match"] = False
+        self.assertTrue(engine._structured_rule_hits(rule, {"reagent_name": name}))
+        self.assertFalse(engine._structured_rule_hits(rule, {"reagent_name": "其他名称"}))
+
     def test_unknown_category_is_not_a_structured_manual_review_category(self) -> None:
         self.assertNotIn("未知类", self.engine.manual_review_categories)
 
