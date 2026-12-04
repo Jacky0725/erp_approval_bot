@@ -251,6 +251,7 @@ class DingTalkNotifierTests(unittest.TestCase):
             manager = AutomationJobManager(root_dir=root)
             with patch("web_runner.load_settings", return_value={}), \
                  patch("web_runner.load_dotenv"), \
+                 patch("workbuddy_reconciliation.refresh_notification") as refresh, \
                  patch("web_runner.DingTalkState") as state, \
                  patch("web_runner.send_task_result_notification", return_value={"sent": True}) as send:
                 state.return_value.load_target.return_value = {"open_conversation_id": "group-1"}
@@ -258,6 +259,7 @@ class DingTalkNotifierTests(unittest.TestCase):
                     "task_id": "task-grouped", "approval": {}, "review_queue": {}, "run_log_path": str(log),
                 })
                 markdown = send.call_args.args[1].markdown
+                refresh.assert_called_once()
                 self.assertIn("未审批/异常试剂归类汇总：共 2 条（1 张清单）", markdown)
                 self.assertIn("SJ202611270002", markdown)
                 self.assertIn("试剂名称残缺或疑似有误（2 条）", markdown)

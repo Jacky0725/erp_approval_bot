@@ -25,6 +25,7 @@ from task_control import SafeStop, checkpoint
 from workbuddy_result_writer import JUDGMENTS_NAME, parse_judgments, publish_result, valid_basis
 from workbuddy_rules import verify_compact
 from workbuddy_identity import IDENTITY_INSTRUCTIONS
+from workbuddy_evidence import complete_evidence, initial_checkpoint, web_trace
 
 
 DEFAULT_HEADLESS_TOOLS = "Read,WebSearch,WebFetch,StructuredOutput"
@@ -268,6 +269,10 @@ def build_headless_prompt(
             entry["规格"] = spec
         if item.get("identity_evidence"):
             entry["本地身份核验"] = item["identity_evidence"]
+        if item.get("name_rule_plan"):
+            entry["本地名称规则预判"] = item["name_rule_plan"]
+        if item.get("name_search_hints"):
+            entry["名称搜索候选"] = item["name_search_hints"]
         items_payload.append(entry)
     items_json = json.dumps(items_payload, ensure_ascii=False, indent=2)
     header = sanitize_headless_instructions(instructions_text)
@@ -299,6 +304,9 @@ def build_headless_prompt(
             output_line,
         ])
     )
+    if state.get("rule_first_version"):
+        from workbuddy_decision import INSTRUCTIONS as RULE_FIRST_INSTRUCTIONS
+        parts.append(RULE_FIRST_INSTRUCTIONS)
     return "\n\n".join(parts)
 
 
@@ -757,6 +765,7 @@ class WorkBuddyHeadless:
 
         use_json_schema = bool(self.config.get("use_json_schema", True))
         budget = int(timeout_seconds or self.config.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS)
+        deadline = time.monotonic() + budget
         prompt = build_headless_prompt(
             state,
             batch_dir,
@@ -775,46 +784,73 @@ class WorkBuddyHeadless:
                 state["headless_pid"] = 0
                 bridge.save(state)
 
-        with tempfile.TemporaryDirectory(prefix="codebuddy-headless-cwd-") as isolated_cwd:
-            stdout_text, stderr_text, returncode = self._run_process(
-                command,
-                stdin_text=prompt,
-                cwd=Path(isolated_cwd),
-                timeout_seconds=budget,
-                on_pid=record_pid,
-                on_exit=clear_pid,
-                check_stop=check_stop,
-                batch_id=str(state["batch_id"]),
-            )
-
-        if returncode != 0:
-            detail = ""
-            if stdout_text.strip():
-                try:
-                    env = _extract_result_envelope(stdout_text)
-                    detail = str(env.get("result") or "").strip()
-                except HeadlessError:
-                    detail = ""
-            detail = (detail or stderr_text or f"CLI exited with code {returncode}").strip()
-            code = classify_cli_error(detail)
-            if code == "auth_failed":
-                raise HeadlessError(
-                    "CodeBuddy 登录态已失效，请在终端执行 codebuddy.cmd 重新登录后重试。",
-                    code=code,
+        def ask(prompt_text: str, expected_ids: set[str], call_budget: int):
+            with tempfile.TemporaryDirectory(prefix="codebuddy-headless-cwd-") as isolated_cwd:
+                stdout_text, stderr_text, returncode = self._run_process(
+                    command,
+                    stdin_text=prompt_text,
+                    cwd=Path(isolated_cwd),
+                    timeout_seconds=call_budget,
+                    on_pid=record_pid,
+                    on_exit=clear_pid,
+                    check_stop=check_stop,
+                    batch_id=str(state["batch_id"]),
                 )
-            if code == "rate_limited":
-                raise HeadlessError(f"CodeBuddy 触发限流或额度限制：{detail[:200]}", code=code)
-            raise HeadlessError(f"CodeBuddy 无头进程退出异常（exit={returncode}）：{detail[:200]}", code=code)
 
-        expected_ids = {str(item["key"]) for item in state["items"]}
-        judgments, metadata = parse_cli_output(
-            stdout_text,
-            expected_batch_id=str(state["batch_id"]),
-            expected_record_ids=expected_ids,
-            raw_stderr=stderr_text,
-            require_rule_read=True,
-            expected_rules_sha256=str(state.get("rules_sha256") or ""),
-        )
+            if returncode != 0:
+                detail = ""
+                if stdout_text.strip():
+                    try:
+                        env = _extract_result_envelope(stdout_text)
+                        detail = str(env.get("result") or "").strip()
+                    except HeadlessError:
+                        detail = ""
+                detail = (detail or stderr_text or f"CLI exited with code {returncode}").strip()
+                code = classify_cli_error(detail)
+                if code == "auth_failed":
+                    raise HeadlessError(
+                        "CodeBuddy 登录态已失效，请在终端执行 codebuddy.cmd 重新登录后重试。",
+                        code=code,
+                    )
+                if code == "rate_limited":
+                    raise HeadlessError(f"CodeBuddy 触发限流或额度限制：{detail[:200]}", code=code)
+                raise HeadlessError(f"CodeBuddy 无头进程退出异常（exit={returncode}）：{detail[:200]}", code=code)
+
+            judgments, metadata = parse_cli_output(
+                stdout_text,
+                expected_batch_id=str(state["batch_id"]),
+                expected_record_ids=expected_ids,
+                raw_stderr=stderr_text,
+                require_rule_read=True,
+                expected_rules_sha256=str(state.get("rules_sha256") or ""),
+            )
+            events, _ = _parse_cli_events(stdout_text)
+            return judgments, metadata, web_trace(events)
+
+        cached = initial_checkpoint(bridge, state)
+        if cached:
+            judgments, trace = cached
+            metadata = {"restored_evidence_checkpoint": True}
+        else:
+            judgments, metadata, trace = ask(prompt, {str(item["key"]) for item in state["items"]}, budget)
+
+        def repair_query(subset: dict[str, Any], extra: str):
+            remaining = int(deadline - time.monotonic())
+            if remaining < 5:
+                raise HeadlessError("本批总超时预算已耗尽，未发起额外补查。", code="timeout")
+            repair_budget = min(remaining, max(5, int((self.config.get("evidence_repair") or {}).get("timeout_seconds", 600))))
+            repair_prompt = build_headless_prompt(subset, batch_dir, instructions_text=instructions_text, use_json_schema=use_json_schema)
+            return ask(repair_prompt + "\n" + extra, {str(item["key"]) for item in subset["items"]}, repair_budget)
+
+        judgments, repair_meta = complete_evidence(bridge, state, judgments, trace, repair_query,
+            enabled=(self.config.get("evidence_repair") or {}).get("enabled", True) is not False)
+        metadata.update(repair_meta)
+        from workbuddy_decision import finalize as finalize_decisions
+        all_trace = list(trace)
+        repair_path = batch_dir / "evidence_repair_web.json"
+        if repair_path.is_file():
+            all_trace.extend(json.loads(repair_path.read_text(encoding="utf-8")))
+        judgments = finalize_decisions(bridge, state, judgments, all_trace)
         freeze_and_publish_headless_result(bridge, state, judgments)
         return metadata
 

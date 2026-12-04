@@ -14,16 +14,17 @@ from reagent_name_rules import unknown_reagent_name_reason  # noqa: E402
 
 class StructuredRulesTest(unittest.TestCase):
     def test_selected_acids_and_amino_acid_family_are_ordinary(self) -> None:
-        for name in ("对甲苯磺酸", "对甲苯磺酸一水合物", "乳酸", "L-赖氨酸", "未知氨基酸", "氨基酸类混合物"):
+        for name in ("对甲苯磺酸", "对甲苯磺酸一水合物", "乳酸", "L-赖氨酸", "氨基酸类混合物"):
             with self.subTest(name=name):
                 result = self.engine.classify({"reagent_name": name, "ordinary_evidence_complete": False})
                 self.assertEqual(result["final_category"], "普通类")
-        self.assertFalse(unknown_reagent_name_reason("未知氨基酸"))
+        # The latest explicit-unknown policy supersedes the old family exception.
+        self.assertTrue(unknown_reagent_name_reason("未知氨基酸"))
         self.assertTrue(unknown_reagent_name_reason("未知样品（疑似氨基酸）"))
         self.assertEqual(self.engine.classify({"reagent_name": "三氟甲磺酸"})["final_category"], "特殊酸")
         self.assertEqual(self.engine.classify({
             "reagent_name": "未知氨基酸", "evidence": "oral LD50 25 mg/kg",
-        })["final_category"], "高毒类")
+        })["final_category"], "未知类")
 
     @classmethod
     def setUpClass(cls) -> None:

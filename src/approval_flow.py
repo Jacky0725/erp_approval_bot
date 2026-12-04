@@ -141,6 +141,8 @@ class ApprovalFlowMixin:
 
         bridge = WorkBuddyBridge(self.root_dir, self.settings)
         active_state = None
+        controlled_id = os.getenv("WORKBUDDY_REJUDGMENT_REQUEST_ID", "").strip()
+        controlled = bridge.controlled_review_request(controlled_id) if controlled_id else None
         configured_mode = workbuddy_dispatch_mode(bridge.config)
         if not workbuddy_mode_enabled(bridge.config):
             raise RuntimeError("WorkBuddy 自动投递尚未启用；请先完成客户端适配或无头模式配置，或使用准备/导入入口。")
@@ -199,8 +201,16 @@ class ApprovalFlowMixin:
                     print("[workbuddy] 本次范围无待办，循环结束。", flush=True)
                     return
                 checkpoint("WorkBuddy 范围已固定", scope=numbers, scope_frozen=True)
+                if controlled and set(numbers) != {row["试剂清单号"] for row in controlled["inputs"]}:
+                    raise ValueError("所选清单与受控重跑范围不一致，未执行。")
                 scope = set(numbers)
                 batches = bridge.batches()
+                if not dry_run:
+                    from workbuddy_reconciliation import reconcile
+                    for old in batches:
+                        if old["status"] in {"needs_attention", "review_pending"} and not old.get("operator_stop_task") and any(
+                                i["input"]["试剂清单号"] in scope for i in old["items"]):
+                            reconcile(bridge, old, client)
                 pauses = bridge.isolatable_pauses(batches) if isolate_pauses else {}
                 if isolate_pauses:
                     TaskControl(self.root_dir).ensure_allowed_start(
@@ -215,6 +225,11 @@ class ApprovalFlowMixin:
                     reported_holds = held_counts
                 bridge.restore_authorized_pause(scope, isolated=set(pauses))
                 def records():
+                    if controlled:
+                        fresh = [{**row, "试剂清单号": number} for number in numbers
+                                 for row in client.fetch_reagent_detail(number)]
+                        yield from bridge.controlled_review_records(controlled, fresh)
+                        return
                     for number in numbers:
                         for record in bridge.matched_records(client, number, dry_run=dry_run or number in held_counts):
                             yield {**record, "试剂清单号": number}
@@ -223,6 +238,8 @@ class ApprovalFlowMixin:
                 batches = bridge.batches()
                 outstanding = [s for s in batches if (s["status"] in {"waiting_result", "imported"}
                     or (s["status"] == "needs_attention" and s.get("generate_library"))) and s["rules_sha256"] == digest
+                    and not bridge.reconciled_batch(s)
+                    and bridge.unresolved_in_scope(s, scope)
                     and (s.get("operator_stop_task"), s["batch_id"]) not in pauses
                     and batch_in_scope(s, scope, reject_partial=True)]
                 if canary_batch_id:
@@ -238,16 +255,20 @@ class ApprovalFlowMixin:
                 trial_options = {"json_handoff": True} if json_handoff else {}
                 if outstanding:
                     state = outstanding[0]
+                    if controlled and any(item["key"] not in controlled["record_keys"] for item in state["items"]):
+                        raise ValueError("待恢复批次包含受控范围外记录，未导入。")
                 elif canary:
                     state = bridge.prepare(records(), compact=compact_rules, scope=scope, require_full=True, **trial_options)
                 else:
                     if pauses:
                         trial_options["isolated"] = set(pauses)
+                    if controlled:
+                        trial_options["record_keys"] = set(controlled["record_keys"])
                     state = bridge.prepare(records(), compact=compact_rules, scope=scope, **trial_options)
                 active_state = state
                 if state is None:
                     bridge.report_pending_reviews(scope)
-                    if (not dry_run and not canary and self.auto_pass_enabled()
+                    if (not controlled and not dry_run and not canary and self.auto_pass_enabled()
                             and self._truthy(os.getenv("WORKBUDDY_AUTO_PASS", "false"))):
                         if configured_mode == "headless" and not workbuddy_headless_auto_pass_allowed(bridge.config):
                             print("[workbuddy auto_pass] 无头模式默认关闭整单自动通过；需显式开启 workbuddy.headless.auto_pass_enabled。", flush=True)
@@ -482,6 +503,8 @@ class ApprovalFlowMixin:
                 if dry_run:
                     print("[workbuddy] 单批测试完成：未写入 ERP、未入记忆、未删除 Excel。")
                     return
+                from workbuddy_reconciliation import reconcile
+                reconcile(bridge, state, client)
                 bridge.require_safe_continuation(state, scope)
                 if canary:
                     return

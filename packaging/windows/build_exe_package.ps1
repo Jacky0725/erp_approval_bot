@@ -71,6 +71,7 @@ $addData = @(
     "$RepoRoot\config\rules.xlsx;app\config",
     "$RepoRoot\config\rules_structured.xlsx;app\config",
     "$RepoRoot\config\name_aliases.yaml;app\config",
+    "$RepoRoot\config\reagent_name_catalog.yaml;app\config",
     "$RepoRoot\config\non_reagent_items.yaml;app\config",
     "$RepoRoot\.env.example;app",
     "$RepoRoot\VERSION;app",

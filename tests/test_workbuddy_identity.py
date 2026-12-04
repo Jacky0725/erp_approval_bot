@@ -21,7 +21,7 @@ def test_verified_trioxsalen_is_available_with_provenance(name):
     assert found["drug_dictionary_match"] is True
     assert found["source_url"].startswith("https://www.sigmaaldrich.cn/")
     assert identity_result_issue({"试剂名称": name}, "普通类", assessment(), found) == ""
-    assert identity_result_issue({"试剂名称": name}, "未知类", assessment("unresolved"), found)
+    assert identity_result_issue({"试剂名称": name}, "未知类", assessment("unresolved"), found) == ""
 
 
 def test_eb_is_not_bound_and_existing_cas_is_not_replaced():
@@ -37,8 +37,10 @@ def test_completed_unknown_identity_can_use_unknown_category(name):
 
 
 @pytest.mark.parametrize("status,searched", [("unavailable", False), ("unresolved", False), ("ambiguous", False)])
-def test_network_failure_cannot_become_unknown_identity(status, searched):
-    assert identity_result_issue({"试剂名称": "EB"}, "未知类", assessment(status, searched, source_url=""))
+def test_model_unknown_is_exempt_but_other_categories_still_require_identity(status, searched):
+    basis = assessment(status, searched, source_url="")
+    assert identity_result_issue({"试剂名称": "EB"}, "未知类", basis) == ""
+    assert identity_result_issue({"试剂名称": "EB"}, "普通类", basis)
 
 
 def test_negated_words_do_not_override_structured_verified_identity():
@@ -58,7 +60,40 @@ def test_confirmed_product_with_unknown_composition_retains_unknown_path():
     assert identity_result_issue({"试剂名称": "商品A"}, "未知类", assessment(composition_status="unknown")) == ""
 
 
+@pytest.mark.parametrize("name", ["未知白色粉末(可能是某种盐类)", "未知绿色固体粉末"])
+@pytest.mark.parametrize("searched", [False, True])
+def test_explicit_unknown_name_is_a_local_decision_without_web_identity(name, searched):
+    basis = assessment("input_only", searched=searched, source_url="", verification_basis="insufficient")
+    assert identity_result_issue({"试剂名称": name}, "未知类", basis) == ""
+    assert identity_result_issue({"试剂名称": name}, "普通类", basis)
+
+
+def test_explicit_unknown_rule_and_missing_evidence_are_distinct():
+    from workbuddy_identity import explicit_unknown_name_rule
+    assert explicit_unknown_name_rule({"试剂名称": "未知氨基酸"})
+    assert identity_result_issue({"试剂名称": "乙醇"}, "未知类",
+                                 assessment("input_only", False, source_url="")) == ""
+    assert identity_result_issue({"试剂名称": "未知粉末"}, "未知类", "身份核验：{bad json")
+
+
 def test_complete_label_reference_must_exist_in_input():
     basis = assessment(source_url="", source_ref="input.desc")
     assert identity_result_issue({"试剂名称": "EB", "desc": "厂家标签：Ethidium bromide，CAS 1239-45-8"}, "溴碘类", basis) == ""
     assert identity_result_issue({"试剂名称": "EB", "desc": ""}, "溴碘类", basis)
+
+
+def test_actual_http_public_sources_are_valid_without_rewriting_the_url():
+    basis = assessment(source_url="http://www.ichemistry.cn/chemistry/327-51-5.htm")
+    assert parse_identity_assessment(basis)["source_url"] == "http://www.ichemistry.cn/chemistry/327-51-5.htm"
+    assert identity_result_issue({"试剂名称": "1,4-二溴-2,5-二氟苯"}, "溴碘类", basis) == ""
+
+
+def test_unknown_waives_only_source_requirement_not_json_shape():
+    assert identity_result_issue({"试剂名称": "标签不清"}, "未知类", assessment(source_url="")) == ""
+    assert identity_result_issue({"试剂名称": "标签不清"}, "未知类", '身份核验：{"status":"verified"}')
+    assert identity_result_issue({"试剂名称": "标签不清"}, "未知类", assessment(searched="false"))
+
+
+@pytest.mark.parametrize("url", ["file:///tmp/source", "javascript:alert(1)", "https://", "https://user:password@example.test/source"])
+def test_non_web_or_credential_urls_are_not_evidence(url):
+    assert parse_identity_assessment(assessment(source_url=url))["status"] == "invalid"

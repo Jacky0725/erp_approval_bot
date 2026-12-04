@@ -9,6 +9,7 @@ from typing import Any
 
 from category_mapper import to_erp_property
 from reagent_name_rules import UNKNOWN_CATEGORY, unknown_reagent_name_reason
+from workbuddy_identity import parse_identity_assessment
 
 
 RAW_NAME_KEY = "\u8bd5\u5242\u540d\u79f0"
@@ -139,12 +140,18 @@ class ReagentMemory:
         now = self._now()
         name = str(identity.get("试剂名称") or "").strip()
         cas = str(identity.get("CAS号") or "").strip()
+        assessment = parse_identity_assessment(str(result.get("判断依据") or ""))
+        category_consensus = bool(assessment and assessment.get("status") == "category_consensus")
+        if category_consensus:
+            cas = ""  # Never choose one of the candidate identities for memory.
         category = str(result.get("物化特性类别") or "").strip()
         unresolved = not to_erp_property(category, self.settings)
         reason = (
             f"{result.get('判断依据') or ''}\n"
             f"WorkBuddy 独立判定；ERP同步={'成功' if synced else '待同步'}；未经人工核实。"
         )
+        if category_consensus:
+            reason += "\n候选类别一致；身份未唯一确认；不保存候选CAS，不允许自动身份复用。"
         with closing(self._connect()) as conn:
             with conn:
                 existing = conn.execute("SELECT * FROM reagent_memory WHERE source = ? LIMIT 1", (source,)).fetchone()
@@ -165,6 +172,9 @@ class ReagentMemory:
                         (now, now, name, self._norm(name), cas, self._norm_cas(cas), category, reason, source, int(unresolved)),
                     )
                     record_id = int(cursor.lastrowid)
+                if category_consensus:
+                    conn.execute("UPDATE reagent_memory SET cas='', cas_key='', reusable=0 WHERE id=?", (record_id,))
+                    return
                 if not synced or unresolved or (existing and existing["conflict"]):
                     return
                 row = conn.execute("SELECT * FROM reagent_memory WHERE id=?", (record_id,)).fetchone()
@@ -987,6 +997,9 @@ class ReagentMemory:
     def is_unsafe_reusable_evidence(row: dict[str, Any] | sqlite3.Row) -> bool:
         reason = str(row.get("reason") or "").strip() if hasattr(row, "get") else str(row["reason"] or "").strip()
         source = str(row.get("source") or "").strip() if hasattr(row, "get") else str(row["source"] or "").strip()
+        assessment = parse_identity_assessment(reason)
+        if (assessment and assessment.get("status") == "category_consensus") or "候选类别一致；身份未唯一确认" in reason:
+            return True
         # Stable-record-ID confirmation after an ERP save is a stronger
         # provenance signal than preliminary web or model evidence.
         if source.lower() == "verified_erp_write":

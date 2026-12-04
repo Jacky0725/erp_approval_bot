@@ -1,5 +1,7 @@
 config_schema_version: 2
 workbuddy:
+  rule_first:
+    enabled: true
   dispatch_mode: headless
   headless:
     enabled: true

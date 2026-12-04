@@ -6,6 +6,22 @@ from typing import Any
 
 UNKNOWN_CATEGORY = "未知类"
 
+# Match the whole description: named reagents such as 镍粉/氯化钠固体
+# must not be classified from their physical form alone.
+GENERIC_UNIDENTIFIED_NAME_PATTERN = r"^(?:(?:某种|某|一种|不明|不明成分|成分不明|不详)?(?:无色|白色|黑色|灰色|绿色|红色|黄色|蓝色|棕色|褐色|透明|不透明|浅绿色|淡黄色|深绿色)?(?:结晶性|结晶|固体|液体|固态|液态)?(?:粉末|粉体|粉状物|固体|液体|有机物|无机物|盐类|化学品|物质|样品))$"
+
+
+def direct_unknown_name_reason(raw_name: str) -> str:
+    name = re.sub(r"\s+", "", str(raw_name or ""))
+    if name in {"标签不清", "标签模糊", "标签腐烂", "标签损坏", "无法辨识", "无法识别", "无标签", "标签缺失"}:
+        return "名称仅说明标签不清或无法辨识物质，直接判未知类，无需身份核验或补查。"
+    identity_name = re.sub(r"(?:浓度|纯度)未知|未知(?:浓度|纯度)", "", name)
+    if "未知" in identity_name:
+        return "试剂名称明确标注未知，按本地名称规则直接判未知类，无需身份核验或补查。"
+    if re.fullmatch(GENERIC_UNIDENTIFIED_NAME_PATTERN, name):
+        return "试剂名称仅描述颜色、形态或物质大类，未指明具体物质，直接判未知类，无需身份核验或补查。"
+    return ""
+
 
 def name_identity_hold_reason(raw_name: str) -> str:
     """Return a hold reason only for an ERP name that cannot identify a reagent."""
@@ -118,6 +134,9 @@ def low_priority_business_normal_name_reason(raw_name: str, *extra_values: Any) 
 
 
 def unknown_reagent_name_reason(raw_name: str, *extra_values: Any) -> str:
+    direct_reason = direct_unknown_name_reason(raw_name)
+    if direct_reason:
+        return direct_reason
     if is_amino_acid_family_label(raw_name):
         return ""
     text = " ".join(str(value or "") for value in (raw_name, *extra_values))

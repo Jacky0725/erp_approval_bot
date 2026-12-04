@@ -12,6 +12,7 @@ import yaml
 from openai import OpenAI
 
 from llm_providers import get_llm_provider, provider_base_url, resolve_llm_api_key
+from reagent_name_catalog import exact_identity, load_catalog, name_key, search_hints
 
 
 CAS_PATTERN = re.compile(r"\b\d{2,7}-\d{2}-\d\b")
@@ -86,6 +87,7 @@ class NameNormalizer:
             paths = (self.settings or {}).get("paths", {})
             self.aliases_path = root_dir / paths.get("name_aliases_yaml", "config/name_aliases.yaml")
         self.alias_data = self._load_aliases(self.aliases_path)
+        self.name_catalog = load_catalog(Path(root_dir), self.settings)
         self.client: OpenAI | None = None
         self._last_llm_normalization_audit: dict[str, Any] = {
             "llm_normalization_attempted": False,
@@ -174,6 +176,15 @@ class NameNormalizer:
             )
 
         if cleaned_name:
+            hints = search_hints(self.name_catalog, raw_name) or search_hints(self.name_catalog, cleaned_name)
+            if hints:
+                result = self._result(raw_name=raw_name, cleaned_name=cleaned_name, standard_name=cleaned_name,
+                    english_name="", source_url="", cas=cas_no, concentration=concentration, aliases=[],
+                    confidence=0.65, reason=hints["reason"])
+                result["candidate_names"] = list(dict.fromkeys([cleaned_name, *hints["candidate_names"]]))[:3]
+                result["name_search_hints"] = hints
+                result["llm_search_candidates_only"] = True
+                return result
             llm_result = self._llm_candidate(
                 raw_name=raw_name,
                 cleaned_name=cleaned_name,
@@ -261,6 +272,9 @@ class NameNormalizer:
         return f"{base} {extra}"
 
     def _lookup_alias(self, cleaned_name: str, raw_name: str) -> dict[str, Any] | None:
+        ambiguous = {name_key(term) for term in self.name_catalog.get("ambiguous_terms", {})}
+        if name_key(cleaned_name) in ambiguous or name_key(raw_name) in ambiguous:
+            return None
         aliases = self.alias_data.get("aliases") or {}
         candidates = self._lookup_keys(cleaned_name, raw_name)
         for key, value in aliases.items():
@@ -291,9 +305,15 @@ class NameNormalizer:
                     "cas": self._cas_for_standard_name(standard_name),
                     "aliases": self._aliases_for_standard_name(standard_name, extra_alias=str(key)),
                 }
+        group = exact_identity(self.name_catalog, cleaned_name) or exact_identity(self.name_catalog, raw_name)
+        if group:
+            return {**group, "aliases": list(group["aliases"])}
         return None
 
     def _lookup_abbreviation(self, cleaned_name: str, raw_name: str) -> tuple[str, list[str]] | None:
+        ambiguous = {name_key(term) for term in self.name_catalog.get("ambiguous_terms", {})}
+        if name_key(cleaned_name) in ambiguous or name_key(raw_name) in ambiguous:
+            return None
         abbreviations = self.alias_data.get("abbreviations") or {}
         candidates = self._lookup_keys(cleaned_name, raw_name)
         for key, value in abbreviations.items():

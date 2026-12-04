@@ -574,7 +574,7 @@ def test_missing_or_unresolved_names_remain_held(name):
     ("普通类", "名称残缺，无法唯一确认物质身份。"),
     ("未知类", "按 BUS-UNK-IDENTITY-COMPOSITION-001 处理。"),
 ])
-def test_model_flags_invalid_identity_without_erp_write(bridge, category, basis):
+def test_model_unknown_is_exempt_while_ordinary_identity_doubts_stay_held(bridge, category, basis):
     source = records(2)
     source[0]["试剂名称"] = "3,3-三甲基-1-丙炔"
     state = bridge.prepare(source)
@@ -584,8 +584,8 @@ def test_model_flags_invalid_identity_without_erp_write(bridge, category, basis)
     pd.DataFrame(rows, columns=RESULT_COLUMNS).to_excel(bridge.batch_path(state) / "result.xlsx", index=False)
     client = Client(source)
     bridge.process(state, client, ReagentMemory(bridge.root_dir), dry_run=False)
-    assert client.writes == ["2"]
-    assert state["items"][0]["status"] == "review"
+    assert client.writes == (["1", "2"] if category == "未知类" else ["2"])
+    assert state["items"][0]["status"] == ("saved" if category == "未知类" else "review")
     assert state["items"][1]["status"] == "saved"
 
 
@@ -783,6 +783,54 @@ def test_missing_name_with_stable_erp_id_can_be_classified_unknown(bridge):
     client = Client(source)
     bridge.process(state, client, ReagentMemory(bridge.root_dir), dry_run=False)
     assert state["items"][0]["status"] == "saved"
+
+
+def test_explicit_unknown_names_write_unknown_without_independent_identity(bridge):
+    source = records(2)
+    for record, name in zip(source, ["未知白色粉末(可能是某种盐类)", "未知绿色固体粉末"]):
+        record["试剂名称"] = name
+    state = bridge.prepare(source)
+    rows = results(bridge, state, "未知类")
+    for row in rows:
+        row["判断依据"] = '身份核验：{"status":"input_only","reason":"名称明确含未知，按本地规则归未知类","source_url":"","searched":false,"verification_basis":"erp_input"}'
+    pd.DataFrame(rows, columns=RESULT_COLUMNS).to_excel(bridge.batch_path(state) / "result.xlsx", index=False)
+    client = Client(source)
+    bridge.process(state, client, ReagentMemory(bridge.root_dir), dry_run=False)
+    assert client.writes == ["1", "2"]
+    assert all(item["status"] == "saved" and item["erp_category"] == "未知类" for item in state["items"])
+
+
+def test_controlled_review_allowlist_excludes_other_rows_and_never_matches_whole_list(bridge):
+    source = records(3)
+    old = bridge.prepare(source)
+    results(bridge, old, "需人工复核")
+    bridge.process(old, Client(source), ReagentMemory(bridge.root_dir), dry_run=False)
+    keys = [item["key"] for item in old["items"][:2]]
+    request = bridge.request_review_rejudgment(old["batch_id"], keys, "只重跑选定两项")
+    frozen = bridge.controlled_review_request(request["request_id"])
+    selected = bridge.controlled_review_records(frozen, source)
+    assert [row["_erp_record_id"] for row in selected] == ["1", "2"]
+    updated = bridge.prepare(selected, record_keys=set(keys))
+    assert {item["key"] for item in updated["items"]} == set(keys)
+    source[0]["物化特性"] = "普通类"
+    assert [row["_erp_record_id"] for row in bridge.controlled_review_records(frozen, source)] == ["2"]
+    source[1]["试剂名称"] = "ERP名称已变化"
+    with pytest.raises(ValueError, match="已变化"):
+        bridge.controlled_review_records(frozen, source)
+
+
+def test_controlled_request_does_not_take_over_unrelated_waiting_batch(bridge):
+    source = records(1)
+    old = bridge.prepare(source)
+    results(bridge, old, "需人工复核")
+    bridge.process(old, Client(source), ReagentMemory(bridge.root_dir), dry_run=False)
+    keys = [old["items"][0]["key"]]
+    request = bridge.request_review_rejudgment(old["batch_id"], keys, "选定一项")
+    foreign = records(1)
+    foreign[0]["_erp_record_id"] = "foreign"
+    bridge.prepare(foreign)
+    with pytest.raises(ValueError, match="范围外"):
+        bridge.prepare(source, record_keys=set(keys))
 
 
 @pytest.mark.parametrize("running", [False, True])

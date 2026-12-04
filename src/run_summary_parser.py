@@ -672,6 +672,7 @@ def run_health(lines: list[str], success: bool | None, error: str) -> str:
         return "warning"
     text = "\n".join(str(line) for line in lines).lower()
     warning_tokens = (
+        "[workbuddy uncertain]",
         "[workbuddy attention]",
         "failed save operation",
         "could not select",

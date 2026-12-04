@@ -170,6 +170,15 @@ def workbuddy_unapproved_items(
             error_code = str(item.get("error_code") or "").strip()
             library = item.get("library") or {}
             library_status = str(library.get("status") or "").strip()
+            from workbuddy_reconciliation import latest
+            observation = latest(state_path.parent / "erp_reconciliation.json", item)
+            if (status != "saved" or error_code) and observation.get("status"):
+                collected.append({"list_number": str(item_input.get("试剂清单号") or ""),
+                    "sequence": str(item_input.get("序号") or ""), "reagent_name": str(item_input.get("试剂名称") or ""),
+                    "cas": str(item_input.get("CAS号") or ""), "reason": observation.get("reason", ""),
+                    "reconciliation_status": observation["status"], "checked_at": observation.get("checked_at", ""),
+                    "erp_category": observation.get("erp_category", "")})
+                continue
             if status != "saved" or error_code:
                 result = item.get("result") or {}
                 reason = str(
@@ -231,6 +240,29 @@ def format_unapproved_items_summary(
 ) -> list[str]:
     if not items:
         return []
+
+    from workbuddy_reconciliation import DONE, UNVERIFIED
+    groups = {status: [] for status in ("done", "uncertain", "pending")}
+    seen = set()
+    for row in items:
+        if not isinstance(row, dict):
+            continue
+        key = tuple(str(row.get(k) or "") for k in ("list_number", "sequence", "reagent_name", "cas"))
+        if key in seen:
+            continue
+        seen.add(key)
+        status = row.get("reconciliation_status")
+        groups["done" if status in DONE else "uncertain" if status in UNVERIFIED else "pending"].append(row)
+    if groups["done"] or groups["uncertain"]:
+        lines = format_unapproved_items_summary(groups["pending"], max_lists=max_lists,
+                    max_items_per_group=max_items_per_group, max_chars=max_chars) if groups["pending"] else []
+        for key, title in (("done", "ERP已分类/清单已通过（不计入未审批）"),
+                           ("uncertain", "ERP状态无法核实（不计入确定未审批，不重写）")):
+            if groups[key]:
+                lines.append(f"\n**{title}：{len(groups[key])} 条**")
+                for row in groups[key][:max_items_per_group]:
+                    lines.append(f"- {row.get('list_number', '')} 序号{row.get('sequence', '')} {row.get('reagent_name', '')}：{truncate(row.get('reason', ''), 100)}")
+        return lines
 
     deduped: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str, str, str]] = set()

@@ -1017,6 +1017,7 @@ class AutomationJobManager:
             "ERP_WRITE_BACKEND",
             "APPROVAL_WRITE_BATCH_SIZE",
             "WORKBUDDY_BATCH_SIZE",
+            "WORKBUDDY_REJUDGMENT_REQUEST_ID",
             "WORKBUDDY_AUTO_PASS",
             "WORKBUDDY_RESULT_TIMEOUT_SECONDS",
             "WORKBUDDY_CANARY_BATCH",
@@ -1037,6 +1038,11 @@ class AutomationJobManager:
             review_queue_data = task_context["review_queue"] if task_context and "review_queue" in task_context else review_queue_summary(self.root_dir, per_page=100)
             batch_dir = ((settings or {}).get("workbuddy") or {}).get("batch_dir")
             if action == "workbuddy_loop":
+                if not (task_context and (task_context.get("control") or {}).get("state") == "stopped"):
+                    from dingtalk_notifier import WORKBUDDY_BATCH_ID_RE
+                    from workbuddy_reconciliation import refresh_notification
+                    batch_ids = {match for line in run_lines for match in WORKBUDDY_BATCH_ID_RE.findall(line)}
+                    refresh_notification(self.root_dir, settings, batch_ids)
                 unapproved_items = workbuddy_unapproved_items(self.root_dir, run_lines, batch_dir=batch_dir)
             elif action == "suggestions":
                 unapproved_items = review_queue_unapproved_items(review_queue_data)

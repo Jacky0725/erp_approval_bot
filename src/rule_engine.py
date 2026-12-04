@@ -301,6 +301,12 @@ class RuleEngine:
         return bool(normalized and normalized != "any" and "concentration" in normalized)
 
     def classify(self, reagent_info: dict[str, Any]) -> dict[str, Any]:
+        from reagent_name_rules import direct_unknown_name_reason
+        unknown_reason = direct_unknown_name_reason(reagent_info.get("reagent_name") or reagent_info.get("name") or "")
+        if unknown_reason:
+            return {"final_category": UNKNOWN_CATEGORY, "matched_categories": [UNKNOWN_CATEGORY],
+                    "reason": unknown_reason, "confidence": 0.98, "need_manual_review": False,
+                    "matched_rule_ids": ["BUS-UNK-GENERIC-NAME-001"], "rule_version": self.rule_version}
         reagent_info = self._apply_structured_alias(reagent_info)
         text = self._reagent_text(reagent_info)
         raw_text = self._raw_reagent_text(reagent_info)

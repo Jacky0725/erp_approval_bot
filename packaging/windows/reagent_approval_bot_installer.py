@@ -371,7 +371,7 @@ def copy_if_exists(source: Path, destination: Path) -> None:
 
 def migrate_legacy_data(target: Path, runtime: Path, log_path: Path) -> None:
     runtime.mkdir(parents=True, exist_ok=True)
-    for relative in (".env", "data", "config/settings.yaml", "config/name_aliases.yaml"):
+    for relative in (".env", "data", "config/settings.yaml", "config/name_aliases.yaml", "config/reagent_name_catalog.yaml"):
         source = target / relative
         destination = runtime / relative
         if not source.exists() or destination.exists():

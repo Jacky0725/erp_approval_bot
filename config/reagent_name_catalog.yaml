@@ -1,0 +1,113 @@
+version: '2026-11-30.1'
+# Exact aliases identify a substance, not its concentration, formulation or hazard category.
+# Misspellings below are search candidates only. Never store them as verified aliases.
+verified_groups:
+  - standard_name: 乙醇
+    english_name: Ethanol
+    cas: 64-17-5
+    aliases: [乙醇, ethanol, ethyl alcohol, EtOH]
+    source_url: https://pubchem.ncbi.nlm.nih.gov/compound/702
+  - standard_name: 甲醇
+    english_name: Methanol
+    cas: 67-56-1
+    aliases: [甲醇, methanol, methyl alcohol, MeOH]
+    source_url: https://pubchem.ncbi.nlm.nih.gov/compound/887
+  - standard_name: 丙酮
+    english_name: Acetone
+    cas: 67-64-1
+    aliases: [丙酮, 二甲基酮, acetone, dimethyl ketone, 2-propanone]
+    source_url: https://pubchem.ncbi.nlm.nih.gov/compound/180
+  - standard_name: 异丙醇
+    english_name: Isopropanol
+    cas: 67-63-0
+    aliases: [异丙醇, 2-丙醇, isopropanol, isopropyl alcohol, 2-propanol]
+    source_url: https://pubchem.ncbi.nlm.nih.gov/compound/3776
+  - standard_name: 乙酸
+    english_name: Acetic acid
+    cas: 64-19-7
+    aliases: [乙酸, 醋酸, acetic acid, ethanoic acid, AcOH]
+    source_url: https://pubchem.ncbi.nlm.nih.gov/compound/176
+  - standard_name: 丙三醇
+    english_name: Glycerol
+    cas: 56-81-5
+    aliases: [丙三醇, 甘油, glycerol, glycerin, glycerine, '1,2,3-propanetriol']
+    source_url: https://pubchem.ncbi.nlm.nih.gov/compound/753
+  - standard_name: 二甲亚砜
+    english_name: Dimethyl sulfoxide
+    cas: 67-68-5
+    aliases: [二甲亚砜, 二甲基亚砜, dimethyl sulfoxide, dimethyl sulphoxide, DMSO]
+    source_url: https://pubchem.ncbi.nlm.nih.gov/compound/679
+  - standard_name: 四氢呋喃
+    english_name: Tetrahydrofuran
+    cas: 109-99-9
+    aliases: [四氢呋喃, tetrahydrofuran, THF]
+    source_url: https://pubchem.ncbi.nlm.nih.gov/compound/8028
+  - standard_name: 二氯甲烷
+    english_name: Dichloromethane
+    cas: 75-09-2
+    aliases: [二氯甲烷, 亚甲基氯, dichloromethane, methylene chloride]
+    source_url: https://pubchem.ncbi.nlm.nih.gov/compound/6344
+  - standard_name: 三氯甲烷
+    english_name: Chloroform
+    cas: 67-66-3
+    aliases: [三氯甲烷, 氯仿, chloroform, trichloromethane]
+    source_url: https://pubchem.ncbi.nlm.nih.gov/compound/6212
+  - standard_name: 乙酸乙酯
+    english_name: Ethyl acetate
+    cas: 141-78-6
+    aliases: [乙酸乙酯, 醋酸乙酯, ethyl acetate, ethyl ethanoate]
+    source_url: https://pubchem.ncbi.nlm.nih.gov/compound/8857
+  - standard_name: 乙腈
+    english_name: Acetonitrile
+    cas: 75-05-8
+    aliases: [乙腈, acetonitrile, methyl cyanide, MeCN]
+    source_url: https://pubchem.ncbi.nlm.nih.gov/compound/6342
+  - standard_name: 乙二醇
+    english_name: Ethylene glycol
+    cas: 107-21-1
+    aliases: [乙二醇, ethylene glycol, '1,2-ethanediol', ethane-1,2-diol]
+    source_url: https://pubchem.ncbi.nlm.nih.gov/compound/174
+  - standard_name: 氢氧化钠
+    english_name: Sodium hydroxide
+    cas: 1310-73-2
+    aliases: [氢氧化钠, 苛性钠, 烧碱, 火碱, sodium hydroxide, caustic soda, NaOH]
+    source_url: https://pubchem.ncbi.nlm.nih.gov/compound/14798
+  - standard_name: 氢氧化钾
+    english_name: Potassium hydroxide
+    cas: 1310-58-3
+    aliases: [氢氧化钾, 苛性钾, potassium hydroxide, caustic potash, KOH]
+    source_url: https://pubchem.ncbi.nlm.nih.gov/compound/14797
+  - standard_name: 过氧化氢
+    english_name: Hydrogen peroxide
+    cas: 7722-84-1
+    aliases: [过氧化氢, hydrogen peroxide, H2O2]
+    source_url: https://pubchem.ncbi.nlm.nih.gov/compound/784
+  - standard_name: 氟化铵
+    english_name: Ammonium fluoride
+    cas: 12125-01-8
+    aliases: [氟化铵, ammonium fluoride]
+    source_url: https://pubchem.ncbi.nlm.nih.gov/compound/25516
+confusable_characters:
+  - [氨, 铵]
+  - [纳, 钠]
+  - [洛, 铬]
+  - [淳, 醇]
+  - [脂, 酯]
+ambiguous_terms:
+  EB:
+    names: [溴化乙锭, 洗脱缓冲液]
+    sources:
+      - https://store.sangon.com/productImage/SDS/A600195/A600195_EN_S.pdf
+      - https://www.qiagen.com/us/resources/faq/199
+  TEA:
+    names: [三乙胺, 三乙醇胺]
+    sources:
+      - https://pubchem.ncbi.nlm.nih.gov/compound/Triethylamine
+      - https://pubchem.ncbi.nlm.nih.gov/compound/Triethanolamine
+search_only_families:
+  依来铬蓝黑:
+    names: [依来铬蓝黑R, 依来铬蓝黑B]
+    scope_confirmed: false
+    sources:
+      - https://www.bjbiotopped.com/product/PNOE1138R.html
+      - https://www.leyan.com/3564-14-5.html

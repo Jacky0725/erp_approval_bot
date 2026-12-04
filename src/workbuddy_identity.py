@@ -5,12 +5,35 @@ import json
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
+from reagent_name_catalog import exact_identity, load_catalog, name_key
 
 
-IDENTITY_POLICY_VERSION = "identity-20261130-v1"
+def valid_source_url(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        parsed = urlsplit(value)
+        return parsed.scheme in {"http", "https"} and bool(parsed.hostname) and not parsed.username and not parsed.password
+    except ValueError:
+        return False
+
+
+IDENTITY_POLICY_VERSION = "identity-20261204-v7-unknown-exempt"
 IDENTITY_INSTRUCTIONS = (
+    "未知类业务例外：模型已明确判未知类的记录无需身份核验、网页证据或补查；仍须合法回复结构及原记录精确对应。"
+    "标签不清、标签模糊、标签腐烂、无法辨识、无标签等无法识别物质的名称直接未知类。"
+    "本地确定性例外：原始试剂名称明确包含‘未知’，或仅描述颜色、形态、物质大类且未指明具体物质时，直接输出未知类；"
+    "例如某种粉末、绿色固体、无色液体、有机物、某种盐类。镍粉、氯化钠固体、乙醇液体等具体物质不适用。"
+    "无需网页核验或补查；status填input_only、searched=false、verification_basis=erp_input，"
+    "注明名称规则依据，不宣称身份已核验。"
+    "ERP名称与CAS只是查询输入；CAS格式/校验位合法不等于身份已核验。"
+    "每条须复用已核验本地资料或实际网页查询证据，没有本地依据时按有效CAS核验，无可用CAS按名称核验。"
+    "已有真实搜索记录须复用，不重复查询；不得用模型知识编造链接或宣称已搜索。"
+    "身份JSON注明verification_basis=verified_web/verified_local/verified_label/erp_input/model_knowledge/insufficient。"
+    "只有ERP输入或模型知识时status填input_only，不能标verified；本地资料复用可用source_ref=local_identity。"
     "先核对本批已核验本地身份资料；不认识的名称须检索可信化学来源、供应商或药品名称词典，"
     "核对全名、别名、俗称及缩写，不得仅凭模型记忆宣告名称不存在或化学上不成立。"
     "缩写必须结合CAS、厂家、货号、标签或用途消歧；存在多个含义时不得按最常见含义绑定CAS。"
@@ -19,21 +42,27 @@ IDENTITY_INSTRUCTIONS = (
     "BUS-UNK-IDENTITY-COMPOSITION-001归未知类。仅凭溴、硝基、酸等片段不推断完整物质及危险类别。"
     "名称修正并可靠确认后重新执行正式规则。仅缺CAS或单项物化数据不是未知类依据。"
     "网络不可用与检索后确认无法消歧应区分；检索失败不能宣告名称错误，应填需人工复核并说明故障。"
-    "判断依据第一行必须为 身份核验： 后接单行JSON，字段status（verified/ambiguous/unresolved/unavailable）、"
+    "判断依据第一行必须为 身份核验： 后接单行JSON，字段status（verified/ambiguous/unresolved/unavailable/category_consensus/input_only）、"
     "reason（具体理由）、source_url（核验URL，无则为空）、searched（是否完成可信资料核查的布尔值）。"
     "后续写适用规则及事实来源。verified须有可追溯来源；若依据输入desc中的完整标签或产品型号，"
     "可增加source_ref=input.desc并说明对应内容，source_url为空，不得把瓶装等包装文字当作完整标签。"
     "ambiguous/unresolved完成核查且无可靠身份时"
     "输出未知类；unavailable输出需人工复核。不得把通用知识伪装成已完成的网页查询。"
     "身份已确认但产品关键配方不明时，可增加composition_status=unknown，按组成未知规则判定。"
+    "仅搜索候选不是已核验身份，不得把名称检索建议提升为确定身份或候选CAS。"
+    "允许category_consensus例外：须有厂家完整产品目录、完整标签或经核验的物质族目录，"
+    "明确限定全部候选，不得以只搜到几个结果为穷尽。身份JSON的status填category_consensus，"
+    "searched=true，candidate_scope填{basis:manufacturer_catalog/full_label/verified_family_catalog,"
+    "complete:true,source_url:来源URL,evidence_text:能包含原名及全部候选名的原文}；"
+    "candidates逐项填{name,cas,category,rule_ids:[本批启用规则ID],source_url,all_rules_checked:true}，"
+    "2至5个不同CAS的候选必须全表检查、类别映射一致且与最终类别相同。任何候选缺证据、类别不同、"
+    "查询失败或范围未证实均不使用该例外。保留歧义且不选定CAS；若范围不明按未知类处理。"
 )
 
 
 def verified_local_identity(root: Path, settings: dict[str, Any], record: dict[str, Any]) -> dict[str, Any] | None:
     path = root / (settings.get("paths") or {}).get("name_aliases_yaml", "config/name_aliases.yaml")
-    if not path.exists():
-        return None
-    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    data = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}) if path.exists() else {}
     def normalize(value: Any) -> str:
         return re.sub(r"\s+", "", str(value or "")).casefold()
     name = normalize(record.get("试剂名称"))
@@ -46,13 +75,18 @@ def verified_local_identity(root: Path, settings: dict[str, Any], record: dict[s
             continue
         if cas and cas != entry.get("cas"):
             continue  # A name alias must not replace an ERP CAS identity.
-        if not str(entry.get("source_url") or "").startswith("https://"):
+        if not valid_source_url(entry.get("source_url")):
             continue
         return {key: entry.get(key) for key in ("standard_name", "english_name", "cas", "source_url", "drug_dictionary_match")}
+    catalog = load_catalog(root, settings)
+    group = exact_identity(catalog, record.get("试剂名称", ""))
+    if group and (not cas or cas == group["cas"]):
+        return {**{key: group[key] for key in ("standard_name", "english_name", "cas", "source_url")},
+                "catalog_version": catalog.get("version", "")}
     return None
 
 
-def parse_identity_assessment(basis: str) -> dict[str, Any] | None:
+def parse_identity_assessment(basis: str, *, require_source: bool = True) -> dict[str, Any] | None:
     first = basis.strip().splitlines()[0] if basis.strip() else ""
     if not first.startswith("身份核验："):
         return None
@@ -60,25 +94,47 @@ def parse_identity_assessment(basis: str) -> dict[str, Any] | None:
         result = json.loads(first.removeprefix("身份核验：").strip())
     except (ValueError, TypeError):
         return {"status": "invalid"}
-    if (not isinstance(result, dict) or result.get("status") not in {"verified", "ambiguous", "unresolved", "unavailable"}
+    if (not isinstance(result, dict) or result.get("status") not in {"verified", "ambiguous", "unresolved", "unavailable", "category_consensus", "input_only"}
             or not isinstance(result.get("searched"), bool) or not isinstance(result.get("reason"), str)
             or not result["reason"].strip() or not isinstance(result.get("source_url"), str)
-            or result["status"] == "verified" and not (result["source_url"].startswith("https://")
-                or result["source_url"] == "" and result.get("source_ref") == "input.desc")):
+            or require_source and result["status"] == "verified" and not (valid_source_url(result["source_url"])
+                or result["source_url"] == "" and result.get("source_ref") in {"input.desc", "local_identity"})):
         return {"status": "invalid"}
     return result
 
 
+def explicit_unknown_name_rule(record: dict[str, Any]) -> str:
+    """Explicit unknown input is a classification rule, not a failed lookup."""
+    from reagent_name_rules import direct_unknown_name_reason
+
+    return direct_unknown_name_reason(record.get("试剂名称", ""))
+
+
 def identity_result_issue(record: dict[str, Any], category: str, basis: str,
-                          local: dict[str, Any] | None = None) -> str:
+                          local: dict[str, Any] | None = None, *,
+                          settings: dict[str, Any] | None = None, rule_ids: set[str] | dict[str, str] | None = None) -> str:
     from reagent_name_rules import name_identity_hold_reason, unknown_reagent_name_reason
 
-    assessment = parse_identity_assessment(basis)
+    assessment = parse_identity_assessment(basis, require_source=category != "未知类")
+    if category == "未知类" and (assessment is None or assessment.get("status") != "invalid"):
+        return ""  # Business classification, never a claim of verified chemical identity.
+    if explicit_unknown_name_rule(record) and (assessment is None or assessment.get("status") != "invalid"):
+        return "" if category == "未知类" else "名称命中明确未知名称规则，须输出未知类。"
     if assessment is not None:
         status = assessment["status"]
         if status in {"invalid", "unavailable"}:
-            return "身份核验结构无效或可信资料查询未完成。"
-        if (status == "verified" and not assessment["source_url"]
+            return ("身份核验结构无效；缺少来源或字段不符合协议。" if status == "invalid"
+                    else f"可信资料查询未完成：{assessment['reason']}")
+        if status == "input_only" or status == "verified" and assessment.get("verification_basis") in {"erp_input", "model_knowledge", "insufficient"}:
+            return "仅ERP输入或模型知识，尚无独立核验依据。"
+        if status == "category_consensus":
+            if local:
+                return "已有唯一核验身份，不能改用候选类别一致路径。"
+            return consensus_result_issue(record, category, assessment, settings, rule_ids)
+        if status == "verified" and assessment.get("source_ref") == "local_identity":
+            if not local:
+                return "未提供被引用的已核验本地身份资料。"
+        elif (status == "verified" and not assessment["source_url"]
                 and str(record.get("desc") or "").strip() in {"", "-", "瓶装", "包装", "未知", "不详"}):
             return "身份核验引用的输入标签或产品资料为空。"
         if status in {"ambiguous", "unresolved"}:
@@ -103,4 +159,56 @@ def identity_result_issue(record: dict[str, Any], category: str, basis: str,
             "无法唯一确认", "不能唯一确认", "身份无法确认", "名称无法识别", "无法确认物质身份",
             "关键组成无法确认", "BUS-UNK-IDENTITY-COMPOSITION-001")):
         return "名称或组成存在身份疑点，缺少结构化核验结果。"
+    return ""
+
+
+def consensus_result_issue(record: dict[str, Any], category: str, assessment: dict[str, Any],
+                           settings: dict[str, Any] | None, rule_ids: set[str] | dict[str, str] | None) -> str:
+    from category_mapper import to_erp_property
+
+    scope = assessment.get("candidate_scope")
+    candidates = assessment.get("candidates")
+    target = to_erp_property(category, settings)
+    if not assessment.get("searched") or not target or target == "未知类":
+        return "共同类别判定未完成可信资料核查或类别无效。"
+    if (not isinstance(scope, dict) or scope.get("basis") not in {
+            "manufacturer_catalog", "full_label", "verified_family_catalog"}
+            or scope.get("complete") is not True or not isinstance(scope.get("evidence_text"), str)
+            or not isinstance(scope.get("source_url"), str)
+            or not isinstance(candidates, list) or not 2 <= len(candidates) <= 5):
+        return "缺少能够限定全部候选的来源、原文或完整候选集合。"
+    if not valid_source_url(scope["source_url"]):
+        label = name_key(record.get("desc", ""))
+        if (scope.get("basis") != "full_label" or scope.get("source_ref") != "input.desc"
+                or not label or name_key(scope["evidence_text"]) not in label):
+            return "候选范围缺少来源URL或与输入完整标签对应的原文。"
+    quote = name_key(scope["evidence_text"])
+    original = name_key(record.get("试剂名称", ""))
+    if not original or original not in quote:
+        return "范围证据未包含ERP原名，不能证明错别字或原名称属于该候选范围。"
+    seen = set()
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            return "候选结构无效。"
+        cas = candidate.get("cas")
+        if not isinstance(cas, str) or not re.fullmatch(r"\d{2,7}-\d{2}-\d", cas):
+            return "候选CAS格式无效。"
+        digits = cas.replace("-", "")
+        if cas in seen or sum(int(d) * i for i, d in enumerate(reversed(digits[:-1]), 1)) % 10 != int(digits[-1]):
+            return "候选CAS重复或校验位无效。"
+        seen.add(cas)
+        name = candidate.get("name")
+        ids = candidate.get("rule_ids")
+        if (not isinstance(name, str) or not name_key(name) or name_key(name) not in quote
+                or not valid_source_url(candidate.get("source_url"))
+                or candidate.get("all_rules_checked") is not True
+                or not isinstance(ids, list) or not ids or not rule_ids
+                or any(not isinstance(rule, str) or rule not in rule_ids for rule in ids)):
+            return "候选身份来源、范围对应关系或启用规则审计不完整。"
+        if not isinstance(candidate.get("category"), str) or to_erp_property(candidate["category"], settings) != target:
+            return "候选类别不一致或与正式类别不一致。"
+        if isinstance(rule_ids, dict) and any(to_erp_property(rule_ids[rule], settings) != target for rule in ids):
+            return "候选引用的规则类别与共同类别不一致。"
+    if str(record.get("CAS号") or "").strip() in seen:
+        return "ERP CAS已对应已核验候选，应优先按该CAS确认身份，而非采用身份歧义例外。"
     return ""

@@ -16,6 +16,13 @@ from workbuddy_bridge import WorkBuddyBridge
 from workbuddy_desktop import WorkBuddyDesktop, literal_keys
 
 
+@pytest.fixture(autouse=True)
+def isolate_read_only_status_queries(monkeypatch):
+    # These orchestration tests stub all ERP IO. Observation behavior is covered
+    # with explicit RPC replies in test_workbuddy_erp_observations.py.
+    monkeypatch.setattr("workbuddy_reconciliation.reconcile", lambda *args, **kwargs: {})
+
+
 def bot_at(tmp_path):
     (tmp_path / "config").mkdir(exist_ok=True)
     (tmp_path / "config/rules_structured.xlsx").write_bytes(b"rules")

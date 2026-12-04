@@ -107,6 +107,7 @@ def migrate_legacy_runtime(executable_dir: Path, runtime: Path) -> None:
         "data",
         "config/settings.yaml",
         "config/name_aliases.yaml",
+        "config/reagent_name_catalog.yaml",
     )
     for relative in legacy_items:
         source = executable_dir / relative

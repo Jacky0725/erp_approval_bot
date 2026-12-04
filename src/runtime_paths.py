@@ -28,6 +28,7 @@ def ensure_runtime_layout() -> None:
     for relative in (
         "config/settings.yaml",
         "config/name_aliases.yaml",
+        "config/reagent_name_catalog.yaml",
         "config/rules.xlsx",
         "config/rules_structured.xlsx",
         ".env.example",
