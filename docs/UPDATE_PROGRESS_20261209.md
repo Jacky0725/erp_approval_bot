@@ -1,5 +1,14 @@
 # 2026-12-09 当前进展
 
+## 用户授权存储清理（已完成，不改业务源码）
+
+- 初始盘点：data约1537.55 MiB、dist约6414.65 MiB、.codex_tmp约1156.33 MiB。最大冗余来自旧打包中间文件，并非当前运行日志；历史发布包、数据库备份与恢复证据不按大小删除。
+- 先预览再执行固定白名单：删除12个旧构建/缓存目录、1987个文件，共2725.41 MiB；含旧installer-stage、PyInstaller/安装器/updater工作目录、旧隔离安装构建及测试快照、旧快捷方式smoke和ruff缓存。路径均解析并确认在工作区，拒绝reparse、Git跟踪文件、活跃进程引用或最近7天修改的目录。
+- 13个超过14天且未占用的普通日志压缩为 data/logs/archive/closed_logs_20261209_125237.zip；原26.471 MiB，归档0.456 MiB，所有条目长度及SHA-256校验后才移除原件。完整runs日志、失败/复核日志、活跃日志、WorkBuddy批次及会话、历史结果不删除。
+- 合计释放2.687 GiB。保留dist/archive、dist/releases、dist/test-install、构建依赖环境、当前程序/浏览器、outputs发布验证环境及业务备份。检测到outputs/performance下仍有独立环境进程，未触碰；近期Python/pytest缓存保留。
+- 清理前后 data/reagent_memory.sqlite、data/review_queue.xlsx SHA-256一致。/api/health通过、PID未改变；/api/status仍为空闲且无待核对WorkBuddy。未重启服务、触发审批/通知、改配置或发布；不需要业务测试替代文件完整性验证。
+- 清单：data/reports/storage_cleanup/20261209_125220_026_preview.json、20261209_125238_301_applied.json。临时执行脚本在.codex_tmp/storage_cleanup_20261209.ps1，默认仅预览，不作为新的自动清理功能。原有config/settings.yaml的12行本地变更保留。
+
 ## V1.0.4 提交与发布（本轮状态）
 
 - 用户授权 commit、push、更新 Release 和进度文件；本轮不重启服务、不发起审批、ERP 写入、模型调用、业务消息或历史清理。
@@ -7,6 +16,8 @@
 - 发布内容：此前整改、基础库整单匹配优先、名称策略、证据公平留存、通知实时分组、毒性组合规则停用、存储/复核队列优化和维护 UI。新安装安全默认值不变，运行数据不清理、不迁移生产数据库。
 - CI/Release 改用新增 requirements-dev-lock.txt，运行安装仍使用 requirements-lock.txt；不升级所保留依赖，不把开发机全局环境作为发布环境。
 - 验证进行中：导出固定发布快照，在既有独立锁定环境编译和全量测试，再执行 GitHub Windows 构建、资产哈希、Defender 和安装生命周期验收。真实 ERP 端到端及用户机器完整矩阵不由这些离线测试替代。
+- 本地发布快照：pip check、编译通过；1533 passed、431 subtests passed、1 deselected（真实 ERP）、1 条已有依赖弃用提示，366.96 秒。24 个模拟页面/尺寸场景及浅深主题检查通过。
+- 首轮 GitHub 分支 CI 48231016434：测试通过，末尾 pip check 失败；Runner 预装 pipx 1.19.2 要求 packaging>=26.3，与项目固定 packaging 26.2 冲突。独立环境本地 pip check 通过，未升级/删包或放宽检查；CI/后续发布工作流改为独立 .ci-venv，再用同一精确锁文件验证。当前标签仍为 c040027，不覆盖标签或产物；应用源码不变，仅主分支工作流修复。
 
 ## Web UI 优化后用户授权重启（已完成）
 
