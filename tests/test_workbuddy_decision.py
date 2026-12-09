@@ -45,6 +45,19 @@ def test_name_rules_are_executed_before_model_prompt(prepared):
     assert "LEGACY-ODO-0058" in prompt and "本地名称规则预判" in prompt and "rule_facts" in prompt
 
 
+def test_verified_name_in_source_title_remains_available_to_name_rules(prepared):
+    bridge, state, engine = prepared
+    item = deepcopy(state["items"][0])
+    item["input"]["CAS号"] = "1750-12-5"
+    row = model_row(state, verified_name=NAME, verified_cas="1750-12-5")
+    receipt = [{"tool": "WebSearch", "output": {"type": "text", "text":
+        f"## 1. [{NAME}]({URL})\n\nCAS 1750-12-5\n\n"}}]
+    result, audit = classify(engine, item, row, receipt, bridge.settings)
+    assert audit["identity_binding"] == "verified_cas_name"
+    assert result["物化特性类别"] == "异味"
+    assert audit["decision_origin"] == "rule_engine"
+
+
 def test_missed_mercapto_rule_is_resolved_before_freezing_or_erp(prepared):
     bridge, state, engine = prepared
     rows = [model_row(state)]
@@ -76,7 +89,7 @@ def test_second_source_requires_same_cas_in_actual_quote(prepared):
     second="https://second.test/sds"
     row=model_row(state,verified_cas="1750-12-5",rule_facts=[{
         "source_url":second,"quote":quote,"entity_cas":"1750-12-5"}])
-    final,audit=classify(engine,state["items"][0],row,trace()+[{"output":second+" "+quote}],bridge.settings)
+    final,audit=classify(engine,state["items"][0],row,trace()+[{"tool":"WebFetch","output":second+" "+quote}],bridge.settings)
     assert final["物化特性类别"] == "高毒类" and audit["accepted_facts"]
 
 
@@ -109,7 +122,7 @@ def test_valid_cas_does_not_inherit_conflicting_erp_name_rules(prepared):
     bridge,state,engine=prepared
     item=deepcopy(state["items"][0]);item["input"]["CAS号"]="64-17-5"
     row=model_row(state,verified_name="乙醇",verified_cas="64-17-5")
-    final,audit=classify(engine,item,row,[{"output":URL+" 乙醇 CAS 64-17-5"}],bridge.settings)
+    final,audit=classify(engine,item,row,[{"tool":"WebFetch","output":URL+" 乙醇 CAS 64-17-5"}],bridge.settings)
     assert audit["identity_binding"] == "verified_cas_name"
     assert final["物化特性类别"] != "异味"
 
@@ -129,6 +142,18 @@ def test_unknown_label_is_decided_locally_without_source(prepared):
     assert result["物化特性类别"] == "未知类"
 
 
+def test_grade_normalization_retains_percentage_for_acid_rules(prepared):
+    from workbuddy_identity import identity_query_name
+    bridge,state,engine=prepared
+    item=deepcopy(state['items'][0])
+    item['input']['试剂名称']='硫酸,AR,68%'
+    item['identity_evidence']={'standard_name':'硫酸','cas':'7664-93-9','source_url':URL,
+                               'name_normalization':identity_query_name(item['input']['试剂名称'])}
+    row=model_row(state,'常规酸',source_ref='local_identity',searched=False)
+    result,_=classify(engine,item,row,[],bridge.settings)
+    assert result['物化特性类别']=='常规酸'
+
+
 def test_historical_batches_and_frozen_decisions_are_protected(prepared):
     bridge,state,engine=prepared
     old=deepcopy(state);old.pop("rule_first_version")
@@ -142,7 +167,8 @@ def test_historical_batches_and_frozen_decisions_are_protected(prepared):
         finalize(bridge,state,rows,trace())
 
 
-def test_bad_cached_ordinary_cannot_bypass_rules_through_bulk_match(prepared):
+@pytest.mark.parametrize("matched_category", ["普通类", "异味"])
+def test_erp_match_result_is_trusted_without_library_rule_comparison(prepared, matched_category):
     bridge,state,engine=prepared
     records=[{"清单号":"SJ001","_erp_record_id":"2","试剂名称":"乙醇","CAS号":"64-17-5",
               "_erp_parent_state":"wait","物化特性":"-"},
@@ -150,24 +176,19 @@ def test_bad_cached_ordinary_cannot_bypass_rules_through_bulk_match(prepared):
               "_erp_parent_state":"wait","物化特性":"-"}]
     from types import SimpleNamespace
     calls=[]
-    def rpc(model,method,args,kwargs):
-        calls.append((model,method))
-        assert model=="reagent.cas" and method=="search_read"
-        return [{"name":NAME,"cas_code":"","phchproperty_id":[2,"普通类"]}]
-    client=SimpleNamespace(protocol="odoo_jsonrpc",fetch_reagent_detail=lambda _:records,_rpc_call=rpc,
-        match_reagent_list=lambda _:pytest.fail("must not copy old ordinary classification"))
+    matched = deepcopy(records)
+    for row in matched:
+        row["物化特性"] = matched_category
+    def match(number):
+        calls.append(number)
+        return {"changes": [], "records": matched}
+    client=SimpleNamespace(protocol="odoo_jsonrpc",fetch_reagent_detail=lambda _:records,
+        _rpc_call=lambda *args: pytest.fail("must not compare ERP library with local rules"),
+        match_reagent_list=match)
     selected=bridge.matched_records(client,"SJ001",dry_run=False)
-    assert selected[0]["试剂名称"]==NAME
-    assert calls==[("reagent.cas","search_read")]
-    assert not (bridge.directory/"erp_matches.json").exists()
-
-
-@pytest.mark.parametrize("cached,expected",[("普通类",True),("异味",False)])
-def test_cache_guard_does_not_disable_consistent_library_results(prepared,cached,expected):
-    from types import SimpleNamespace
-    from workbuddy_decision import cached_rule_conflicts
-    bridge,state,engine=prepared
-    client=SimpleNamespace(protocol="odoo_jsonrpc",_rpc_call=lambda *args:[{
-        "name":NAME,"cas_code":"","phchproperty_id":[1,cached]}])
-    rows=[{"试剂名称":NAME,"CAS号":"","物化特性":"-"}]
-    assert bool(cached_rule_conflicts(bridge,rows,client)) is expected
+    assert selected == matched
+    assert calls == ["SJ001"]
+    assert (bridge.directory/"erp_matches.json").exists()
+    state["status"] = "completed"
+    bridge.save(state)
+    assert bridge.prepare(selected) is None

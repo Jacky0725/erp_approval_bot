@@ -215,11 +215,15 @@ class RuleEngineTest(unittest.TestCase):
         self.assertIn("\u6613\u71c3\u6db2\u4f53", result["matched_categories"])
 
     def test_azide_is_classified_as_explosive(self) -> None:
-        for name in ("\u53e0\u6c2e\u5316\u94a0", "\u53e0\u5316\u94a0", "sodium azide"):
+        # Generic azide recognition remains explosive; an independently
+        # matched reject/toxic example must retain its higher priority.
+        for name, expected in (("叠氮化钠", "剧毒品"), ("叠化钠", "易爆类"), ("sodium azide", "易爆类")):
             with self.subTest(name=name):
                 result = self.engine.classify({"reagent_name": name, "text": name, "allow_default_normal": True})
 
-                self.assertEqual(result["final_category"], "\u6613\u7206\u7c7b")
+                self.assertEqual(result["final_category"], expected)
+                self.assertIn("易爆类", result["matched_categories"])
+                self.assertFalse(result["need_manual_review"])
 
     def test_perchloric_acid_uses_concentration_threshold(self) -> None:
         low = self.engine.classify({"reagent_name": "70%\u9ad8\u6c2f\u9178", "allow_default_normal": True})

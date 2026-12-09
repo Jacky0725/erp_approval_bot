@@ -26,6 +26,7 @@ from erp_api_discovery import ApiDiscoveryAnalyzer, ApiDiscoveryRecorder, ErpApi
 from llm_extractor import LlmExtractor
 from name_normalizer import NameNormalizer
 from non_reagent_classifier import NonReagentClassifier
+from review_queue_storage import batch_review_writes
 from reagent_name_rules import UNKNOWN_CATEGORY, is_amino_acid_family_label, name_identity_hold_reason, unknown_reagent_name_reason
 from reagent_data_minimizer import minimize_reagent_record
 from reagent_memory import ReagentMemory
@@ -1527,23 +1528,8 @@ class ApprovalFlowMixin:
             name_hold_reason = name_identity_hold_reason(reagent_name)
             if name_hold_reason:
                 suggestion = self.unknown_reagent_suggestion(reagent, name_hold_reason)
-                suggestion["最终建议类别"] = ""
-                suggestion["命中类别"] = []
-                suggestion["大模型候选类别"] = []
-                suggestion["置信度"] = 0.0
-                suggestion["需人工复核"] = True
-                suggestion["名称需人工复核"] = True
-                suggestion["查询需人工"] = True
-                suggestion["名称标准化置信度"] = 0.0
-                suggestion["资料可信度"] = 0.0
-                suggestion["查询相关性通过"] = False
-                suggestion["证据质量"] = "name_identity_hold"
-                suggestion["查询来源"] = "name_identity_hold"
-                suggestion["明确未知名称规则命中"] = False
-                suggestion["unknown_name_rule"] = False
                 suggestions_by_index[index] = suggestion
-                self.add_manual_review_item(reagent, {}, reason=name_hold_reason)
-                print(f"[name_hold] {reagent.get('序号', '')} {reagent_name}: {name_hold_reason}")
+                print(f"[name_unknown] {reagent.get('序号', '')} {reagent_name}: {name_hold_reason}")
                 continue
 
             unknown_reason = unknown_reagent_name_reason(
@@ -3806,6 +3792,7 @@ class ApprovalFlowMixin:
     def normalize_cas(cas: str) -> str:
         return re.sub(r"[\s\u200b\u200c\u200d\ufeff]+", "", str(cas or "").strip())
 
+    @batch_review_writes
     def apply_approval_write_mode(self, page: Page, suggestions: list[dict[str, Any]]) -> dict[str, set[str]]:
         result: dict[str, set[str]] = {
             "attempted": set(),
@@ -4047,6 +4034,16 @@ class ApprovalFlowMixin:
                 self.clear_web_write_failure(suggestion)
                 if self.remember_verified_approval_suggestion(suggestion, category):
                     print(f"Stored verified ERP API approval result in reagent memory: {sequence} {reagent_name} -> {category}")
+                consecutive_failures = 0
+                if mode == "generate_library":
+                    row = self.find_reagent_row_by_sequence(page, sequence, reagent_name, cas)
+                    if row is None:
+                        self.record_pending_library({"list_number": self.current_detail_list_number(), "sequence": sequence,
+                            "name": reagent_name, "cas": cas, "category": category, "state": "needs_review",
+                            "row_key": str(suggestion.get("_control_row_key") or "")})
+                        self.record_save_result(f"reagent_library_{sequence}", False, "已保存分类，但未找到试剂库生成行。")
+                    else:
+                        self.generate_verified_reagent_library(page, writer, row, suggestion, category)
                 continue
 
             for write_attempt in range(1, write_attempt_limit + 1):
@@ -4250,21 +4247,28 @@ class ApprovalFlowMixin:
                     break
 
             if mode == "generate_library" and verified and row is not None:
-                operation = {"list_number": self.current_detail_list_number(), "sequence": sequence, "name": reagent_name, "cas": cas, "category": category, "state": "pending", "row_key": str(suggestion.get("_control_row_key") or "")}
-                self.record_pending_library(operation)
-                checkpoint("V1 试剂库生成前安全点")
-                operation["state"] = "sending"
-                self.record_pending_library(operation)
-                generated = writer.generate_reagent_library(page, row)
-                self.record_save_result(f"reagent_library_{sequence}", generated, category)
-                operation["state"] = "done" if generated else "needs_review"
-                self.record_pending_library(operation)
-                print(f"Generate reagent library result for sequence {sequence}: {generated}")
+                self.generate_verified_reagent_library(page, writer, row, suggestion, category)
 
         if mode == "save_one":
             return result
 
         return result
+
+    def generate_verified_reagent_library(self, page: Page, writer: ApprovalWriter, row: Any,
+                                         suggestion: dict[str, Any], category: str) -> None:
+        sequence = str(suggestion.get("序号") or "")
+        operation = {"list_number": self.current_detail_list_number(), "sequence": sequence,
+                     "name": str(suggestion.get("试剂名称") or ""), "cas": str(suggestion.get("CAS号") or ""),
+                     "category": category, "state": "pending", "row_key": str(suggestion.get("_control_row_key") or "")}
+        self.record_pending_library(operation)
+        checkpoint("V1 试剂库生成前安全点")
+        operation["state"] = "sending"
+        self.record_pending_library(operation)
+        generated = writer.generate_reagent_library(page, row)
+        self.record_save_result(f"reagent_library_{sequence}", generated, category)
+        operation["state"] = "done" if generated else "needs_review"
+        self.record_pending_library(operation)
+        print(f"Generate reagent library result for sequence {sequence}: {generated}")
 
     def queue_low_confidence_write_skips(self, suggestions: list[dict[str, Any]], *, min_confidence: float) -> None:
         for suggestion in suggestions:

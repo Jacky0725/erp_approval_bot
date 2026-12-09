@@ -36,11 +36,17 @@ def test_completed_unknown_identity_can_use_unknown_category(name):
     assert identity_result_issue({"试剂名称": name}, "普通类", assessment("unresolved", source_url=""))
 
 
-@pytest.mark.parametrize("status,searched", [("unavailable", False), ("unresolved", False), ("ambiguous", False)])
+@pytest.mark.parametrize("status,searched", [("unresolved", False), ("ambiguous", False)])
 def test_model_unknown_is_exempt_but_other_categories_still_require_identity(status, searched):
     basis = assessment(status, searched, source_url="")
     assert identity_result_issue({"试剂名称": "EB"}, "未知类", basis) == ""
     assert identity_result_issue({"试剂名称": "EB"}, "普通类", basis)
+
+
+def test_unavailable_lookup_cannot_be_saved_as_unknown():
+    for category in ("未知类", "普通类", "需人工复核"):
+        assert "查询未完成" in identity_result_issue(
+            {"试剂名称": "EB"}, category, assessment("unavailable", False, source_url=""))
 
 
 def test_negated_words_do_not_override_structured_verified_identity():

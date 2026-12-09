@@ -37,6 +37,7 @@ ENV_KEYS = SECRET_KEYS | {
     "AUTO_PASS", "PROCESS_ALL_TODOS", "PROCESS_ALL_TODOS_MAX", "APP_DRY_RUN",
     "APPROVAL_WRITE_MODE", "APPROVAL_WRITE_MIN_CONFIDENCE", "APPROVAL_WRITE_BATCH_SIZE", "ERP_WRITE_BACKEND",
     "LLM_PROVIDER", "LLM_BASE_URL", "LLM_MODEL", "SILICONFLOW_BASE_URL", "SILICONFLOW_MODEL",
+    "ENABLE_LLM_MANUAL_REVIEW_ADVICE", "ADOPT_LLM_SECOND_OPINION_WHEN_RULE_UNRESOLVED",
 }
 
 # Each section is limited to its portable leaf fields. Runtime trust and file paths stay local.
@@ -47,7 +48,9 @@ SETTING_FIELDS = {
                   "reuse_chat": bool, "compact_rules": bool, "freeze_web_todo_scope": bool},
     "llm": {"provider": str, "base_url": str, "model": str, "timeout_seconds": int, "max_retries": int},
     "approval": {"write_mode": str, "erp_write_backend": str, "write_min_confidence": float,
-                 "write_batch_size": int, "parallel_workers": int},
+                 "write_batch_size": int, "parallel_workers": int, "enable_llm_manual_review_advice": bool,
+                 "llm_manual_review_advice_mode": str, "adopt_llm_second_opinion_when_rule_unresolved": bool},
+    "maintenance": {"audit_log_max_bytes": int},
     "approval.identity_enrichment": {"enabled": bool, "base_url": str, "model": str, "timeout_seconds": int,
                                      "max_calls_per_batch": int, "max_calls_per_day": int},
     "scheduler": {"enabled": bool, "mode": str, "interval_hours": int, "daily_time": str,
@@ -67,6 +70,9 @@ SAFETY_FIELDS = {
     "APP_DRY_RUN", "AUTO_PASS", "APPROVAL_WRITE_MODE", "ERP_WRITE_BACKEND", "ERP_URL", "ERP_USERNAME",
     "app.dry_run", "approval.write_mode", "approval.erp_write_backend", "notification.dingtalk.enabled",
     "dingtalk_stream.enabled", "dingtalk_stream.open_conversation_id", "memory_sync.auto_upload_after_memory_change",
+    "approval.enable_llm_manual_review_advice", "approval.llm_manual_review_advice_mode",
+    "approval.adopt_llm_second_opinion_when_rule_unresolved", "ENABLE_LLM_MANUAL_REVIEW_ADVICE",
+    "ADOPT_LLM_SECOND_OPINION_WHEN_RULE_UNRESOLVED",
 }
 WRITE_MODES = {"disabled", "multi_page", "generate_library"}
 WRITE_BACKENDS = {"web_ui", "api_read_web_write", "api_write_with_web_verify"}
@@ -143,7 +149,7 @@ def _validate(key: str, value, kind: type) -> None:
     elif kind is float:
         valid = type(value) in (int, float) and 0 <= value <= 1
     elif kind is int:
-        valid = type(value) is int and 0 <= value <= 1_000_000
+        valid = type(value) is int and 0 <= value <= (1024**3 if key == "maintenance.audit_log_max_bytes" else 1_000_000)
     elif kind is str:
         valid = isinstance(value, str) and len(value) <= 4096 and not any(ch in value for ch in "\0\r\n")
     elif kind is list:
@@ -159,13 +165,15 @@ def _validate(key: str, value, kind: type) -> None:
         valid = value in WRITE_BACKENDS
     elif key == "scheduler.mode":
         valid = value in {"interval", "daily"}
+    elif key == "approval.llm_manual_review_advice_mode":
+        valid = value in {"batch", "on_demand"}
     elif key == "scheduler.daily_time":
         valid = bool(re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value))
     elif key == "dingtalk_control.admin_user_ids":
         valid = all(item.count("/") == 1 and all(item.split("/")) for item in value)
     elif key in {"workbuddy.result_timeout_seconds", "workbuddy.max_write_attempts"}:
         valid = value > 0
-    elif key in {"APP_DRY_RUN", "AUTO_PASS", "PROCESS_ALL_TODOS"}:
+    elif key in {"APP_DRY_RUN", "AUTO_PASS", "PROCESS_ALL_TODOS", "ENABLE_LLM_MANUAL_REVIEW_ADVICE", "ADOPT_LLM_SECOND_OPINION_WHEN_RULE_UNRESOLVED"}:
         valid = value.lower() in {"true", "false", "1", "0", "yes", "no", "on", "off"}
     if not valid:
         raise ConfigTransferError(f"配置字段取值无效：{key}")

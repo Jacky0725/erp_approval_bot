@@ -49,6 +49,33 @@ def test_submit_only_after_full_validation_and_confirm_twice(harness):
     h.button.click.assert_called_once()
 
 
+def test_delayed_todo_and_parent_state_are_polled_without_resubmitting(harness):
+    h = harness
+    ticks = []
+    h.button.click.side_effect = lambda: None
+    def advance(_):
+        ticks.append(True)
+        if len(ticks) >= 3:
+            h.todos.clear()
+        if len(ticks) >= 4:
+            h.row["_erp_parent_state"] = "done"
+    h.page.wait_for_timeout.side_effect = advance
+    h.service.run(["SJ001"])
+    assert len(ticks) == 5
+    h.button.click.assert_called_once()
+    assert h.service.receipt("SJ001") == "submitted_verified"
+
+
+def test_pending_submission_times_out_once_without_resubmit(harness):
+    h = harness
+    h.button.click.side_effect = lambda: None
+    with pytest.raises(RuntimeError, match="禁止自动重发"):
+        h.service.run(["SJ001"])
+    assert h.page.wait_for_timeout.call_count == 10
+    h.button.click.assert_called_once()
+    assert h.service.receipt("SJ001") == "needs_review"
+
+
 @pytest.mark.parametrize("kind", ["empty", "unmatched", "unknown_category", "no_id",
     "no_parent", "not_wait", "duplicate", "wrong_list", "wrong_page", "pagination", "manual",
     "pending_batch", "stopped_batch", "review", "library", "library_confirm", "no_button"])

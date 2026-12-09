@@ -307,6 +307,24 @@ def test_execute_batch_timeout_and_safe_stop_terminate_process_tree(tmp_path: Pa
     assert 22222 in killed
 
 
+@pytest.mark.parametrize("phase", ["register_pid", "wait"])
+@pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt])
+def test_process_cleanup_covers_unexpected_failures(tmp_path, monkeypatch, phase, error_type):
+    proc = _FakePopen(delay_seconds=60)
+    killed = []
+    monkeypatch.setattr(wh, "terminate_process_tree", lambda p: (killed.append(p.pid), p.terminate()))
+    adapter = wh.WorkBuddyHeadless({}, popen_factory=lambda *a, **k: proc)
+    exits = []
+    def fail(*args):
+        raise error_type("synthetic failure")
+    with pytest.raises(error_type, match="synthetic failure"):
+        adapter._run_process(["fake"], stdin_text="", cwd=tmp_path, timeout_seconds=10,
+            on_pid=fail if phase == "register_pid" else None,
+            on_exit=lambda: exits.append(True), check_stop=fail if phase == "wait" else None, batch_id="")
+    assert killed == [proc.pid]
+    assert exits == [True]
+
+
 def test_freeze_and_publish_rejects_rule_tampering_and_frozen_digest_change(tmp_path: Path) -> None:
     bridge, state = _prepare_isolated_batch(tmp_path)
     keys = [item["key"] for item in state["items"]]
@@ -401,9 +419,8 @@ def test_scheduler_preflight_allows_headless_without_interactive_desktop(tmp_pat
     assert manager_started[1][1]["AUTO_PASS"] == "true"
 
 
-def test_web_and_dingtalk_respect_headless_mode_and_auto_pass_opt_in(tmp_path: Path, monkeypatch) -> None:
+def test_web_and_dingtalk_respect_headless_mode_and_auto_pass_opt_in(tmp_path: Path, monkeypatch, run_with_ticket) -> None:
     from unittest.mock import Mock
-    from fastapi.testclient import TestClient
     import web_app
 
     cfg = _make_fake_cli_env(tmp_path)
@@ -436,14 +453,14 @@ def test_web_and_dingtalk_respect_headless_mode_and_auto_pass_opt_in(tmp_path: P
     # Web UI /api/run also keeps WORKBUDDY_AUTO_PASS=false by default in headless mode
     start = Mock(return_value={"started": True})
     monkeypatch.setattr(web_app.manager, "start", start)
-    resp = TestClient(web_app.app).post("/api/run", data={"action": "workbuddy_loop", "approval_write_mode": "generate_library"})
+    resp = run_with_ticket({"action": "workbuddy_loop", "approval_write_mode": "generate_library"})
     assert resp.status_code == 200
     assert start.call_args.args[1]["WORKBUDDY_AUTO_PASS"] == "false"
 
     # Explicit opt-in unlocks auto_pass for both DingTalk and Web UI
     settings["workbuddy"]["headless"]["auto_pass_enabled"] = True
     assert web_app.dingtalk_run_options()["WORKBUDDY_AUTO_PASS"] == "true"
-    resp2 = TestClient(web_app.app).post("/api/run", data={"action": "workbuddy_loop", "approval_write_mode": "generate_library"})
+    resp2 = run_with_ticket({"action": "workbuddy_loop", "approval_write_mode": "generate_library"})
     assert resp2.status_code == 200
     assert start.call_args.args[1]["WORKBUDDY_AUTO_PASS"] == "true"
 
@@ -529,8 +546,7 @@ def test_packaged_runtime_defaults_reset_headless_settings(tmp_path: Path) -> No
     assert actual["workbuddy"]["headless"]["cli_script"] == ""
 
 
-def test_dashboard_renders_headless_badge_and_saves_headless_settings(tmp_path: Path, monkeypatch) -> None:
-    from fastapi.testclient import TestClient
+def test_dashboard_renders_headless_badge_and_saves_headless_settings(tmp_path: Path, monkeypatch, local_web_client) -> None:
     import web_app
     import web_runner
 
@@ -543,7 +559,7 @@ def test_dashboard_renders_headless_badge_and_saves_headless_settings(tmp_path: 
         }
     }
     monkeypatch.setattr(web_runner, "load_settings", lambda: settings)
-    client = TestClient(web_app.app)
+    client = local_web_client
     run_html = client.get("/run").text
     settings_html = client.get("/settings").text
     assert "当前投递：CodeBuddy CLI 无头模式" in run_html

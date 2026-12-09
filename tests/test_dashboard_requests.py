@@ -99,6 +99,11 @@ vm.runInContext(helper, context);
   context.displayTime = value => context.safe(value);
   context.selectedTodoNumbers = () => [];
   context.lastFinishedAt = '';
+  // readAndRenderStatus also renders the new maintenance button state. These
+  // normally come from dashboard initialization outside this isolated slice.
+  context.maintenanceTaskRunning = false;
+  context.storageBenchmarkRunning = false;
+  context.maintenanceControlsAvailable = true;
   context.activePage = 'artifacts';
   const forces = [];
   context.refreshArtifacts = async options => {

@@ -21,7 +21,6 @@ from openpyxl import load_workbook
 
 from audit_logger import AuditLogger
 from category_mapper import erp_candidates_for_rule_category, erp_property_options
-from reagent_name_rules import name_identity_hold_reason
 from excel_exports import write_excel_atomic
 from erp_api_client import ErpListNotPending, require_pending_match_records
 from runtime_paths import source_root
@@ -525,44 +524,24 @@ class WorkBuddyBridge:
             self.audit.info(json.dumps({"event": "workbuddy_list_skipped", "list_number": number,
                                         "reason": str(error)}, ensure_ascii=False))
             return []
-        if any(name_identity_hold_reason(row.get("试剂名称") or row.get("name"))
-               and text(row.get("物化特性")) in EMPTY_PROPERTIES for row in records):
-            print(f"[workbuddy] 清单 {number} 含名称待核对项，跳过整单一键匹配。", flush=True)
-            return records
         if dry_run or not any(text(r.get("物化特性")) in EMPTY_PROPERTIES for r in records):
             return records
-        from workbuddy_decision import cached_rule_conflicts
-        conflicts = cached_rule_conflicts(self, records, client)
-        if conflicts:
-            self.audit.info(json.dumps({"event": "workbuddy_cached_rule_conflict", "list_number": number,
-                                        "conflicts": conflicts}, ensure_ascii=False))
-            print(f"[workbuddy rule_first] {number}：旧库结果与名称规则冲突或不可核对，跳过整单匹配，优先逐条判定。", flush=True)
-            def first(record):
-                name = text(record.get("试剂名称"))
-                return not any(value.startswith(name + "：") for value in conflicts)
-            return sorted(records, key=first)
-        # One list-level operation per set of ERP line ids. Persist before send;
+        # One operation per list, even if its line-id set later changes. Persist before send;
         # an interrupted request must be reconciled, never blindly repeated.
         key = hashlib.sha256(json.dumps([number, sorted(text(r.get("_erp_record_id")) for r in records)], ensure_ascii=False).encode()).hexdigest()
         path = self.directory / "erp_matches.json"
         history = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-        previous = history.get(key)
-        if previous:
-            if previous["status"] != "completed":
+        previous_matches = [entry for entry in history.values() if entry.get("list_number") == number]
+        if previous_matches:
+            if any(entry["status"] != "completed" for entry in previous_matches):
                 raise RuntimeError(f"清单 {number} 上次一键匹配结果待核对，未自动重试。")
-            return records
-        pending_ids = {item["input"]["_erp_record_id"] for state in self.batches() for item in state["items"]
-                       if requires_review(state, item) and item["input"]["试剂清单号"] == number}
-        if any(text(row.get("_erp_record_id") or row.get("id")) in pending_ids
-               and text(row.get("物化特性")) in EMPTY_PROPERTIES for row in records):
-            print(f"[workbuddy] 清单 {number} 含仍为空的人工复核项，跳过整表一键匹配。", flush=True)
             return records
         def persist():
             self.directory.mkdir(parents=True, exist_ok=True)
             temporary = path.with_suffix(".tmp")
             temporary.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
             self._replace_checkpoint(temporary, path)
-        history[key] = {"list_number": number, "status": "sending"}
+        history[key] = {"list_number": number, "status": "sending", "started_at": datetime.now().isoformat()}
         checkpoint("ERP 一键匹配前", current_list=number)
         persist()
         try:
@@ -581,7 +560,9 @@ class WorkBuddyBridge:
             persist()
             self.audit.info(json.dumps({"event": "workbuddy_erp_match", **history[key]}, ensure_ascii=False))
             raise
-        history[key] = {"list_number": number, "status": "completed", "changes": outcome["changes"]}
+        history[key].update(status="completed", changes=outcome["changes"],
+                            completed_at=datetime.now().isoformat(),
+                            remaining_count=sum(text(row.get("物化特性")) in EMPTY_PROPERTIES for row in outcome["records"]))
         persist()
         self.audit.info(json.dumps({"event": "workbuddy_erp_match", **history[key]}, ensure_ascii=False))
         print(f"[workbuddy] 一键匹配 {number}：完成，{len(outcome['changes'])} 条类别变化。", flush=True)
@@ -1154,6 +1135,7 @@ class WorkBuddyBridge:
                 self._confirm_reviewed_rows(state, client)
         duplicate_conflicts = self.duplicate_result_conflicts(state)
         consensus_rule_ids = None
+        name_rule_engine = None
         for item in state["items"]:
             checkpoint("WorkBuddy 明细安全点", batch_id=state["batch_id"])
             if item["status"] in {"saved", "review"}:
@@ -1169,6 +1151,9 @@ class WorkBuddyBridge:
             category = result["物化特性类别"]
             basis = str(result.get("判断依据") or "")
             assessment = parse_identity_assessment(basis)
+            if assessment and assessment.get("source_ref") == "local_name_rule" and name_rule_engine is None:
+                from workbuddy_decision import engine_for
+                name_rule_engine = engine_for(self, state)
             if assessment and assessment.get("status") == "category_consensus" and consensus_rule_ids is None:
                 workbook = load_workbook(self.batch_path(state) / "rules.xlsx", read_only=True, data_only=True)
                 try:
@@ -1177,7 +1162,7 @@ class WorkBuddyBridge:
                 finally:
                     workbook.close()
             name_issue = identity_result_issue(item["input"], category, basis, item.get("identity_evidence"),
-                                               settings=self.settings, rule_ids=consensus_rule_ids)
+                                               settings=self.settings, rule_ids=consensus_rule_ids, name_rule_engine=name_rule_engine)
             if name_issue:
                 if not dry_run:
                     item["evidence_issue_code"] = (raw_assessment(basis).get("evidence_issue_code")

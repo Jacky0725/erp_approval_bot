@@ -135,13 +135,18 @@ class ErpSessionMixin:
                         with stage_logger.stage(getattr(after_login, "__name__", "after_login")):
                             after_login(page)
 
-                    with stage_logger.stage("save_final_capture"):
-                        page.screenshot(path=str(screenshot_path), full_page=True)
-                        html_path.write_text(page.content(), encoding="utf-8")
+                    try:
+                        with stage_logger.stage("save_final_capture"):
+                            page.screenshot(path=str(screenshot_path), full_page=True)
+                            html_path.write_text(page.content(), encoding="utf-8")
 
-                    print(f"Saved homepage screenshot: {screenshot_path}")
-                    print(f"Saved homepage HTML: {html_path}")
-                    self.print_page_structure(page)
+                        print(f"Saved homepage screenshot: {screenshot_path}")
+                        print(f"Saved homepage HTML: {html_path}")
+                        self.print_page_structure(page)
+                    except (Error, OSError, RuntimeError) as capture_error:
+                        if not callback_started:
+                            raise
+                        print(f"[warning] Business callback completed; final diagnostics failed: {capture_error}")
                     return
                 except (Error, RuntimeError) as error:
                     last_error = error
@@ -420,12 +425,15 @@ class ErpSessionMixin:
 
                 raise RuntimeError(
                     f"{field_name} input value verification failed after fill/type; "
-                    f"read back {written!r}"
+                    "input content omitted"
                 )
             except (Error, TimeoutError, RuntimeError) as error:
-                last_error = error
+                # Playwright's exception call log can itself contain fill/type
+                # arguments, even when our verification message is redacted.
+                safe_error = RuntimeError("password input failed; content omitted") if field_name == "password" else error
+                last_error = safe_error
                 self.capture_login_failure(scope, log_dir, f"login_fill_{field_name}_failed_{attempt}")
-                print(f"Login {field_name} fill attempt {attempt}/3 failed: {error}")
+                print(f"Login {field_name} fill attempt {attempt}/3 failed: {safe_error}")
                 try:
                     page = scope.page if hasattr(scope, "page") else scope
                     page.wait_for_timeout(500)

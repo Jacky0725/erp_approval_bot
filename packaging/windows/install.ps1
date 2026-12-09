@@ -46,7 +46,8 @@ if (!(Test-Path $VenvDir)) {
 $VenvPython = Join-Path $VenvDir "Scripts\python.exe"
 Write-Host "Installing Python dependencies..."
 & $VenvPython -m pip install --upgrade pip
-& $VenvPython -m pip install -r (Join-Path $InstallDir "requirements.txt")
+& $VenvPython -m pip install -r (Join-Path $InstallDir "requirements-lock.txt")
+if ($LASTEXITCODE -ne 0) { throw "Locked dependency installation failed." }
 
 Write-Host "Installing Playwright Chromium browser..."
 & $VenvPython -m playwright install chromium

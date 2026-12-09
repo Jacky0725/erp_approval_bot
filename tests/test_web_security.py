@@ -28,6 +28,80 @@ def test_rejects_cross_site_write_with_valid_token():
         }))
 
 
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_synthetic_testserver_host_is_never_a_runtime_exception(method):
+    security = WebSecurity()
+    with pytest.raises(HTTPException, match="地址"):
+        security.validate_request(request(method, {
+            "host": "testserver", "origin": "http://testserver", "x-reagent-csrf": security.csrf_token,
+        }))
+
+
+def test_local_run_still_requires_a_valid_operation_ticket(local_web_client, monkeypatch):
+    import web_app
+    start = patch("web_app.manager.start")
+    with start as mocked:
+        response = local_web_client.post("/api/run", data={"action": "suggestions"})
+        assert response.status_code == 403
+        mocked.assert_not_called()
+
+
+def test_testserver_cannot_reach_update_or_run():
+    import web_app
+    with TestClient(web_app.app) as client, patch("web_app.manager.start") as start, patch("web_app._install_update") as update:
+        assert client.post("/api/run", data={"action": "suggestions"}).status_code == 403
+        assert client.post("/api/update/install", json={}).status_code == 403
+        start.assert_not_called()
+        update.assert_not_called()
+
+
+@pytest.mark.parametrize("filename", ["web_run_state.yaml", "erp_api_candidate.yaml", "memory.sqlite", "memory.db", "reagent_memory_backup.txt"])
+def test_download_rejects_private_runtime_files(tmp_path, monkeypatch, filename):
+    import web_app
+    monkeypatch.setattr(web_app, "LOG_DIR", tmp_path)
+    (tmp_path / filename).write_text("synthetic data", encoding="utf-8")
+    assert web_app.artifact_path_for_download(filename) is None
+    (tmp_path / "approval_suggestions.xlsx").write_bytes(b"synthetic report")
+    assert web_app.artifact_path_for_download("approval_suggestions.xlsx") == tmp_path / "approval_suggestions.xlsx"
+
+
+@pytest.mark.parametrize("path,worker", [("/api/llm/models", "fetch_provider_models"),
+                                       ("/api/review/llm_advice", "generate_review_llm_advice"),
+                                       ("/api/update/install", "_install_update")])
+def test_blocking_requests_leave_health_responsive(monkeypatch, path, worker):
+    import asyncio
+    import threading
+    import httpx
+    import web_app
+    from fastapi.responses import JSONResponse
+
+    entered, release = threading.Event(), threading.Event()
+    def slow(*args, **kwargs):
+        entered.set()
+        if not release.wait(timeout=5):
+            raise AssertionError("worker was not released while health was checked")
+        return JSONResponse({}) if worker == "_install_update" else {"generated": True}
+    monkeypatch.setattr(web_app, worker, slow)
+    monkeypatch.setattr(web_app.manager, "status", lambda: {"running": False})
+    async def check():
+        headers = {"Origin": "http://localhost:8000", "X-Reagent-CSRF": web_app.security.csrf_token}
+        payload = {"operation_ticket": web_app.security.issue_ticket("update", {})["ticket"]} if worker == "_install_update" else {}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web_app.app),
+                                    base_url="http://localhost:8000", headers=headers) as client:
+            task = asyncio.create_task(client.post(path, json=payload))
+            try:
+                assert await asyncio.to_thread(entered.wait, 2)
+                assert not task.done()
+                response = await asyncio.wait_for(client.get("/api/health"), timeout=2)
+                assert response.status_code == 200
+                assert not task.done()
+            finally:
+                release.set()
+                response = await task
+            assert response.status_code == 200
+    asyncio.run(check())
+
+
 def test_rejects_bad_origin_and_accepts_local_write():
     security = WebSecurity()
     with pytest.raises(HTTPException, match="来源"):

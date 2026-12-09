@@ -88,6 +88,10 @@ def classify_unapproved_reason(
     code = str(error_code or "").strip().upper()
     stage_text = str(stage or "").strip()
 
+    if any(marker in lowered for marker in ("model_not_searched", "untraced_search_evidence",
+                                            "evidence_retention_truncated", "missing_local_evidence")):
+        return "evidence_insufficient", UNAPPROVED_REASON_LABELS["evidence_insufficient"]
+
     if any(kw in lowered for kw in (
         "cas_name_mismatch", "cas与名称不符", "cas和名称不符", "cas号与名称不符",
         "cas号与试剂名称不符", "cas与试剂名称不符", "cas不对应", "cas与名称不对应",
@@ -172,10 +176,20 @@ def workbuddy_unapproved_items(
             library_status = str(library.get("status") or "").strip()
             from workbuddy_reconciliation import latest
             observation = latest(state_path.parent / "erp_reconciliation.json", item)
-            if (status != "saved" or error_code) and observation.get("status"):
+            library_pending = generate_library and library_status not in {"created_verified", "existing_unchanged"}
+            if observation.get("status") == "list_approved":
+                continue
+            if (status != "saved" or error_code or library_pending) and observation.get("status") and not (
+                    status == "saved" and not error_code and library_pending
+                    and observation["status"] == "erp_classified"):
+                original_reason = str(item.get("detail") or (item.get("result") or {}).get("判断依据") or "")
+                observed_reason = observation.get("reason", "")
+                if observation["status"] == "pending" and original_reason:
+                    observed_reason += "；原处理原因：" + original_reason
                 collected.append({"list_number": str(item_input.get("试剂清单号") or ""),
                     "sequence": str(item_input.get("序号") or ""), "reagent_name": str(item_input.get("试剂名称") or ""),
-                    "cas": str(item_input.get("CAS号") or ""), "reason": observation.get("reason", ""),
+                    "cas": str(item_input.get("CAS号") or ""), "reason": observed_reason,
+                    "error_code": error_code, "stage": str(item.get("stage") or ""),
                     "reconciliation_status": observation["status"], "checked_at": observation.get("checked_at", ""),
                     "erp_category": observation.get("erp_category", "")})
                 continue
@@ -208,6 +222,7 @@ def workbuddy_unapproved_items(
                     "error_code": "LIBRARY_CONFIRM",
                     "stage": "生成试剂库",
                     "reason_code": "library_confirm",
+                    "maintenance_only": True,
                 })
     return collected
 
@@ -231,6 +246,27 @@ def review_queue_unapproved_items(review_queue: dict[str, Any] | None) -> list[d
     return items
 
 
+def _task_item_groups(items: list[dict[str, Any]] | None) -> dict[str, list[dict]]:
+    from workbuddy_reconciliation import DONE, UNVERIFIED
+    groups = {status: [] for status in ("done", "uncertain", "pending", "maintenance")}
+    seen = set()
+    for row in items or []:
+        if not isinstance(row, dict):
+            continue
+        if row.get("reconciliation_status") == "list_approved":
+            continue
+        key = tuple(str(row.get(k) or "") for k in ("list_number", "sequence", "reagent_name", "cas"))
+        if key in seen:
+            continue
+        seen.add(key)
+        status = row.get("reconciliation_status")
+        group = ("uncertain" if status in UNVERIFIED else "maintenance"
+                 if row.get("maintenance_only") or row.get("error_code") == "LIBRARY_CONFIRM"
+                 else "done" if status in DONE else "pending")
+        groups[group].append(row)
+    return groups
+
+
 def format_unapproved_items_summary(
     items: list[dict[str, Any]] | None,
     *,
@@ -238,26 +274,15 @@ def format_unapproved_items_summary(
     max_items_per_group: int = 8,
     max_chars: int = 1800,
 ) -> list[str]:
-    if not items:
+    groups = _task_item_groups(items)
+    if not any(groups.values()):
         return []
-
-    from workbuddy_reconciliation import DONE, UNVERIFIED
-    groups = {status: [] for status in ("done", "uncertain", "pending")}
-    seen = set()
-    for row in items:
-        if not isinstance(row, dict):
-            continue
-        key = tuple(str(row.get(k) or "") for k in ("list_number", "sequence", "reagent_name", "cas"))
-        if key in seen:
-            continue
-        seen.add(key)
-        status = row.get("reconciliation_status")
-        groups["done" if status in DONE else "uncertain" if status in UNVERIFIED else "pending"].append(row)
-    if groups["done"] or groups["uncertain"]:
+    if groups["done"] or groups["uncertain"] or groups["maintenance"]:
         lines = format_unapproved_items_summary(groups["pending"], max_lists=max_lists,
                     max_items_per_group=max_items_per_group, max_chars=max_chars) if groups["pending"] else []
         for key, title in (("done", "ERP已分类/清单已通过（不计入未审批）"),
-                           ("uncertain", "ERP状态无法核实（不计入确定未审批，不重写）")):
+                           ("uncertain", "ERP状态无法核实（不计入确定未审批，不重写）"),
+                           ("maintenance", "试剂库维护待确认（不计入未审批）")):
             if groups[key]:
                 lines.append(f"\n**{title}：{len(groups[key])} 条**")
                 for row in groups[key][:max_items_per_group]:
@@ -367,6 +392,11 @@ def build_task_result_message(
 ) -> DingTalkMessage:
     action_label = action_labels().get(action, action or "自动化任务")
     status = "已人工停止" if stopped else "成功" if success else "失败"
+    groups = _task_item_groups(unapproved_items) if not stopped else _task_item_groups([])
+    if action == "workbuddy_loop" and success and not stopped:
+        status = ("执行结束，仍有待处理项" if groups["pending"] or workbuddy_issues else
+                  "执行结束，ERP状态待核实" if groups["uncertain"] else
+                  "执行结束，试剂库待确认" if groups["maintenance"] else "执行完成")
     title = f"试剂审批任务{status}"
     lines = [
         f"### {title}",
@@ -384,8 +414,15 @@ def build_task_result_message(
         lines.append(f"- 需人工复核：{approval.get('manual_review', 0)} 条")
 
     review_queue = {} if stopped else review_queue or {}
+    if action == "workbuddy_loop" and not stopped:
+        lines.append(f"- 本次批次待处理：{len(groups['pending'])} 条")
+        if groups["uncertain"]:
+            lines.append(f"- 本次ERP状态待核实：{len(groups['uncertain'])} 条")
     if review_queue.get("exists"):
-        lines.append(f"- 复核队列待处理：{review_queue.get('pending', 0)} 条")
+        if action == "workbuddy_loop":
+            lines.append(f"- 人工复核页面队列：{review_queue.get('pending', 0)} 条（批次问题另计）")
+        else:
+            lines.append(f"- 复核队列待处理：{review_queue.get('pending', 0)} 条")
 
     if error:
         lines.append(f"- 错误：{truncate(error, 220)}")

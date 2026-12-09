@@ -236,10 +236,13 @@ class WorkBuddyAutoPass:
                 # No stop checkpoint inside an in-flight submission/readback.
                 self._confirm_approval_modal()
                 verified_state = None
-                for _ in range(2):
+                confirmations = 0
+                for _ in range(10):
                     self.page.wait_for_timeout(1000)
                     if number in todo_numbers(self.client.fetch_todo_tasks(all_pages=True)):
-                        raise RuntimeError("提交后仍在待办中")
+                        confirmations = 0
+                        verified_state = None
+                        continue
                     after = self.client.fetch_reagent_detail(number)
                     state = {str(row.get("_erp_parent_state") or "") for row in after}
                     identities = {str(row.get("_erp_record_id") or ""):
@@ -247,10 +250,19 @@ class WorkBuddyAutoPass:
                          str(row.get("CAS号") or ""), str(row.get("物化特性") or ""),
                          str(row.get("type") or ""), str(row.get("desc") or "")) for row in after}
                     if (len(after) != len(before) or identities != before or len(state) != 1
-                            or state & {"", "wait", "cancel", "cancelled", "reject", "rejected", "refuse", "refused", "draft"}
+                            or state & {"", "cancel", "cancelled", "reject", "rejected", "refuse", "refused", "draft"}
                             or verified_state is not None and state != verified_state):
                         raise RuntimeError("提交后的清单身份、类别或状态未能确认")
+                    if state == {"wait"}:
+                        confirmations = 0
+                        verified_state = None
+                        continue
                     verified_state = state
+                    confirmations += 1
+                    if confirmations == 2:
+                        break
+                if confirmations < 2:
+                    raise RuntimeError("提交后仍在待办中或状态未能在等待期限内稳定确认")
                 self.set_state(number, "submitted_verified")
                 self.audit(number, "submitted_verified", "已两次核对离开待办及明细状态，不代表下游流程结束")
             except Exception as error:

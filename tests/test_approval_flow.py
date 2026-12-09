@@ -1870,6 +1870,29 @@ class ApprovalFlowTodoLoopTest(unittest.TestCase):
         self.assertTrue(all(item["查询来源"] == "business_rule_unknown_name" for item in suggestions))
         self.assertEqual(len(bot.review_items), 0)
 
+    def test_missing_name_becomes_unknown_without_search_or_reusable_memory(self) -> None:
+        class MissingNameBot(Bot):
+            def current_detail_list_number(self):
+                return "SJ-MISSING"
+
+            def read_current_page_reagents(self, page):
+                return [{"序号": "1", "试剂名称": "没写", "CAS号": "-", "物化特性": "-"}]
+
+            def search_reagents_parallel(self, items):
+                raise AssertionError("missing name must not trigger website search")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = MissingNameBot()
+            bot.root_dir = Path(tmp)
+            bot.settings = {"paths": {"reagent_memory_sqlite": "data/memory.sqlite"}}
+            engine = RuleEngine.from_excel(ROOT_DIR / "config" / "rules.xlsx")
+            suggestions = bot.process_current_unmatched_reagent_page(object(), engine, None, {})
+            self.assertEqual(suggestions[0]["最终建议类别"], "未知类")
+            self.assertFalse(suggestions[0]["需人工复核"])
+            memory = ReagentMemory.from_settings(bot.settings, bot.root_dir)
+            self.assertFalse(memory.remember_suggestion(suggestions[0]))
+            self.assertIsNone(memory.lookup(raw_name="没写"))
+
     def test_duplicate_reagents_share_search_result_within_run(self) -> None:
         class DuplicateSearchBot(Bot):
             def __init__(self) -> None:

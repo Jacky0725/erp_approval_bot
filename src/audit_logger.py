@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import logging
 import hashlib
+import os
+from uuid import uuid4
 from threading import Lock
 from dataclasses import dataclass
 from datetime import datetime
@@ -16,9 +18,26 @@ _HANDLER_LOCK = Lock()
 class CloseAfterEmitFileHandler(logging.FileHandler):
     """Release the Windows file handle after each record while retaining logger locking."""
 
+    def __init__(self, *args, max_bytes: int = 10 * 1024 * 1024, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.max_bytes = max(0, max_bytes)
+
+    def _archive_if_full(self) -> None:
+        path = Path(self.baseFilename)
+        try:
+            if self.max_bytes and path.exists() and path.stat().st_size >= self.max_bytes:
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+                archive = path.with_name(f"{path.stem}.{stamp}.{os.getpid()}.{uuid4().hex[:8]}{path.suffix}")
+                os.replace(path, archive)
+        except (FileNotFoundError, PermissionError):
+            # Another writer may have rotated or still hold the file. Keep
+            # appending the audit record; retry rotation on the next emit.
+            return
+
     def emit(self, record: logging.LogRecord) -> None:
         try:
             if self.stream is None:
+                self._archive_if_full()
                 self.stream = self._open()
             logging.StreamHandler.emit(self, record)
         finally:
@@ -48,7 +67,9 @@ class AuditLogger:
 
         with _HANDLER_LOCK:
             if not logger.handlers:
-                handler = CloseAfterEmitFileHandler(log_file, encoding="utf-8", delay=True)
+                maintenance = settings.get("maintenance", {}) or {}
+                max_bytes = int(maintenance.get("audit_log_max_bytes", 10 * 1024 * 1024))
+                handler = CloseAfterEmitFileHandler(log_file, encoding="utf-8", delay=True, max_bytes=max_bytes)
                 formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
                 handler.setFormatter(formatter)
                 logger.addHandler(handler)

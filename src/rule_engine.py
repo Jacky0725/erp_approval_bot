@@ -408,7 +408,7 @@ class RuleEngine:
             toxic_hits = self._toxic_threshold_hits(rule.category, raw_text)
             # Legacy rows whose *only* purpose is to describe a threshold
             # must not be treated as free-text evidence.  Conversely, a
-            # structured GHS rule such as H301+H311+H331 is evidence in its
+            # enabled structured GHS rule such as H330 is evidence in its
             # own right and must survive when no LD50/LC50 number is present.
             if toxic_hits is not None and (
                 toxic_hits or self._rule_uses_toxicity_threshold(rule) or not rule.rule_id
@@ -717,7 +717,7 @@ class RuleEngine:
 
     def _sort_matched_categories(self, matches: dict[str, RuleMatch]) -> list[str]:
         rank = {category: index for index, category in enumerate(self.priority)}
-        has_reject_match = any(category in {"不建议接收类", "拒收类"} for category in matches)
+        has_reject_match = any(category in CRITICAL_PRIORITY for category in matches)
         return sorted(
             matches,
             key=lambda category: (
@@ -1105,7 +1105,8 @@ class RuleEngine:
     def _inhalation_toxicity_values(text: str) -> list[tuple[float, str, str]]:
         values: list[tuple[float, str, str]] = []
         normalized = str(text or "").replace("μ", "u").replace("µ", "u")
-        pattern = re.compile(r"(\d+(?:\.\d+)?)\s*(ppm|mg\s*/\s*l)", flags=re.I)
+        pattern = re.compile(r"(?<![\d.,])([1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+                             r"(?![\d.,])\s*(ppm|mg\s*/\s*l)", flags=re.I)
         for match in pattern.finditer(normalized):
             start = max(0, match.start() - 80)
             end = min(len(normalized), match.end() + 80)
@@ -1113,7 +1114,7 @@ class RuleEngine:
             if not any(marker in context for marker in ("lc50", "吸入", "inhalation")):
                 continue
             unit = re.sub(r"\s+", "", match.group(2).lower())
-            values.append((float(match.group(1)), unit, context))
+            values.append((float(match.group(1).replace(",", "")), unit, context))
         return values
 
     @staticmethod
@@ -2251,6 +2252,9 @@ class RuleEngine:
             index = name_text.find(acid)
             while index != -1:
                 after = name_text[index + len(acid) :]
+                # Concentration and reagent grade suffixes describe the acid;
+                # they are not chemical salt/ester substituents.
+                after = re.sub(r"^(?:(?:[<>≤≥=]*\d+(?:\.\d+)?[%％])|(?:ar|gr|cp|acs|分析纯|优级纯|化学纯))+", "", after)
                 if after and not after.startswith(("溶液", "水溶液", "或", "或者", "/", "／", "和", "及", "、")):
                     return True
                 index = name_text.find(acid, index + 1)
@@ -2376,7 +2380,8 @@ class RuleEngine:
             )
         )
         is_oral = any(word in normalized for word in ("经口", "口服", "oral", "gavage"))
-        is_dermal = any(word in normalized for word in ("经皮", "dermal", "percutaneous", "skin ld50"))
+        is_dermal = any(word in normalized for word in ("经皮", "dermal", "percutaneous", "skin ld50")) or bool(
+            re.search(r"\bld50\s*[:=]?\s*skin\b", normalized))
         is_inhalation = any(word in normalized for word in ("吸入", "inhalation", "inhaled", "lc50"))
         return is_oral, is_dermal, is_inhalation, is_unsupported
 
@@ -2384,7 +2389,8 @@ class RuleEngine:
     def _toxicity_values(text: str) -> list[tuple[float, str, str]]:
         values: list[tuple[float, str, str]] = []
         normalized = text.replace("μ", "u").replace("µ", "u")
-        pattern = re.compile(r"(\d+(?:\.\d+)?)\s*(ug/kg|µg/kg|μg/kg|mg/kg|g/kg)", flags=re.I)
+        pattern = re.compile(r"(?<![\d.,])([1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+                             r"(?![\d.,])\s*(ug/kg|µg/kg|μg/kg|mg/kg|g/kg)", flags=re.I)
         endpoint_pattern = re.compile(
             r"ld50|lc50|ldlo|半数致死量?|致死量",
             flags=re.I,
@@ -2413,12 +2419,23 @@ class RuleEngine:
             # Keep enough text before the endpoint for forms like
             # "oral rat LD50", but never cross the previous endpoint.
             previous_endpoint_end = endpoints[index - 1].end() if index else 0
+            if index:
+                previous_dose = pattern.search(normalized, endpoints[index-1].end(), endpoint.start())
+                if previous_dose:
+                    previous_endpoint_end = previous_dose.end()
             context_start = max(previous_endpoint_end, endpoint.start() - 80)
             # Do not let an adjacent endpoint's route (for example, a later
             # subcutaneous LDLo) contaminate this LD50's route detection.
             context_end = min(next_endpoint_start, value_match.end() + 80)
+            own_prefix = normalized[context_start:value_match.end()].lower()
+            if any(RuleEngine._toxicity_route_flags(own_prefix)[:2]):
+                context_end = value_match.end()
+            else:
+                boundary = re.search(r"[;；。\n]", normalized[value_match.end():context_end])
+                if boundary:
+                    context_end = value_match.end()+boundary.start()
             context = normalized[context_start:context_end].lower()
-            values.append((float(value_match.group(1)), value_match.group(2).lower(), context))
+            values.append((float(value_match.group(1).replace(",", "")), value_match.group(2).lower(), context))
         return values
 
     @staticmethod

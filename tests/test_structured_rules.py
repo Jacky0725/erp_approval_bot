@@ -780,15 +780,34 @@ class StructuredRulesTest(unittest.TestCase):
         self.assertIn("T-TOX-001", result["matched_rule_ids"])
         self.assertFalse(result["need_manual_review"])
 
-    def test_ghs_acute_tox_category_3_is_high_toxicity(self) -> None:
+    def test_ghs_acute_tox_category_3_combination_is_disabled(self) -> None:
         result = self.engine.classify(
             {
                 "reagent_name": "测试物",
                 "evidence": "H301; H311; H331; Acute Tox. 3",
             }
         )
-        self.assertEqual(result["final_category"], "高毒类")
-        self.assertIn("BUS-TOX-ACUTE-CAT3-001", result["matched_rule_ids"])
+        self.assertEqual(result["final_category"], "")
+        self.assertTrue(result["need_manual_review"])
+        self.assertNotIn("高毒类", result["matched_categories"])
+        self.assertNotIn("BUS-TOX-ACUTE-CAT3-001", result.get("matched_rule_ids", []))
+
+    def test_category_3_combination_keeps_independent_hazard_rules(self) -> None:
+        for evidence, expected, rule_id in (
+            ("H225; flash point 11 C", "易燃液体", "BUS-FLA-GHS-H224-226-001"),
+            ("大鼠经口 LD50: 100 mg/kg", "刺激性", "T-IRR-ORAL-001"),
+            ("大鼠经口 LD50: 20 mg/kg", "高毒类", "T-TOX-002"),
+            ("大鼠经口 LD50: 4 mg/kg", "剧毒品", "T-TOX-001"),
+            ("H330 fatal if inhaled", "高毒类", "BUS-TOX-INH-H330-001"),
+        ):
+            with self.subTest(evidence=evidence):
+                result = self.engine.classify({
+                    "reagent_name": "氘代甲醇" if expected == "易燃液体" else "测试物",
+                    "evidence": f"H301; H311; H331; {evidence}",
+                })
+                self.assertEqual(result["final_category"], expected)
+                self.assertIn(rule_id, result["matched_rule_ids"])
+                self.assertFalse(result["need_manual_review"])
 
     def test_injection_route_ld50_never_triggers_oral_or_dermal_thresholds(self) -> None:
         evidence = (
@@ -796,8 +815,10 @@ class StructuredRulesTest(unittest.TestCase):
             "大鼠腹腔 LD50: 31mg/kg; 小鼠皮下 LDLo: 280mg/kg."
         )
         result = self.engine.classify({"reagent_name": "氟化铵", "evidence": evidence})
-        self.assertEqual(result["final_category"], "高毒类")
-        self.assertNotIn("T-ACU-DERM-001", result["matched_rule_ids"])
+        self.assertEqual(result["final_category"], "")
+        self.assertTrue(result["need_manual_review"])
+        self.assertNotIn("高毒类", result["matched_categories"])
+        self.assertNotIn("T-ACU-DERM-001", result.get("matched_rule_ids", []))
         self.assertNotIn("剧毒品", result["matched_categories"])
 
     def test_verified_dermal_ld50_still_uses_dermal_threshold(self) -> None:
@@ -833,7 +854,7 @@ class StructuredRulesTest(unittest.TestCase):
         self.assertEqual(result["final_category"], "特殊酸")
 
     def test_structured_rule_id_and_confidence_are_executed(self) -> None:
-        result = self.engine.classify({"reagent_name": "叠氮化钠", "text": "叠氮化钠"})
+        result = self.engine.classify({"reagent_name": "叠氮基测试试剂", "text": "叠氮基测试试剂"})
         self.assertIn("SPECIAL-EXP-001", result["matched_rule_ids"])
         self.assertEqual(result["confidence"], 0.92)
 

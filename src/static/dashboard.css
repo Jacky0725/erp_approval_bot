@@ -2869,3 +2869,19 @@
 .metric-model-value { font-size: 15px !important; margin-top: 14px !important; }
 .metric-gate-value { font-size: 18px !important; margin-top: 12px !important; }
 .settings-actions-inline { position: static; box-shadow: none; border: 0; padding: 0; background: transparent; }
+
+@layer pages {
+  #settingsStorageTools { min-width: 0; }
+  .settings-section.settings-section-collapsed > :not(.settings-section-head) { display: none; }
+  .maintenance-unavailable .settings-grid { display: none; }
+  .maintenance-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: end;
+    gap: var(--space-3);
+  }
+  .maintenance-controls label { flex: 1 1 10rem; min-width: 0; }
+  .maintenance-controls button { flex: 0 0 auto; }
+  .maintenance-path { overflow-wrap: anywhere; white-space: normal; }
+  #runControl { scroll-margin-top: var(--space-6); }
+}

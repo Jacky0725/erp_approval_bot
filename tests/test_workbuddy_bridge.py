@@ -522,13 +522,40 @@ def test_match_checkpoint_prevents_repeat_and_dry_run_is_read_only(bridge):
     assert calls==['SJ001']
 
 
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_changed_line_ids_do_not_repeat_or_bypass_list_match(bridge, uncertain):
+    source = records(1)
+    client = Client(source)
+    calls = []
+    def match(number):
+        calls.append(number)
+        if uncertain:
+            raise TimeoutError("response lost")
+        return {"changes": [], "records": deepcopy(source)}
+    client.match_reagent_list = match
+    if uncertain:
+        with pytest.raises(TimeoutError):
+            bridge.matched_records(client, "SJ001", dry_run=False)
+    else:
+        bridge.matched_records(client, "SJ001", dry_run=False)
+    client.records = records(2)
+    if uncertain:
+        with pytest.raises(RuntimeError, match="待核对"):
+            bridge.matched_records(client, "SJ001", dry_run=False)
+    else:
+        assert len(bridge.matched_records(client, "SJ001", dry_run=False)) == 2
+    assert calls == ["SJ001"]
+
+
 @pytest.mark.parametrize("name", ["", "没写", "自制溶液"])
-def test_invalid_name_skips_list_wide_match(bridge, name):
+def test_invalid_name_does_not_skip_list_wide_match(bridge, name):
     source = records(2)
     source[0]["试剂名称"] = name
     client = Client(source)
-    client.match_reagent_list = lambda number: pytest.fail("name hold must precede ERP list-wide match")
+    calls = []
+    client.match_reagent_list = lambda number: calls.append(number) or {"changes": [], "records": deepcopy(source)}
     assert bridge.matched_records(client, "SJ001", dry_run=False) == source
+    assert calls == ["SJ001"]
 
 
 def test_clear_name_without_cas_can_still_match(bridge):
@@ -537,6 +564,31 @@ def test_clear_name_without_cas_can_still_match(bridge):
     client = Client(source)
     client.match_reagent_list = lambda number: {"changes": [], "records": deepcopy(source)}
     assert bridge.matched_records(client, "SJ001", dry_run=False) == source
+
+
+def test_prior_manual_review_does_not_skip_first_match(bridge):
+    source = records(1)
+    state = bridge.prepare(source)
+    results(bridge, state, "需人工复核")
+    bridge.process(state, Client(source), ReagentMemory(bridge.root_dir), dry_run=False)
+    client = Client(source)
+    calls = []
+    client.match_reagent_list = lambda number: calls.append(number) or {"changes": [], "records": deepcopy(source)}
+    bridge.matched_records(client, "SJ001", dry_run=False)
+    bridge.matched_records(client, "SJ001", dry_run=False)
+    assert calls == ["SJ001"]
+
+
+@pytest.mark.parametrize("name", ["", "没写", "未知药品（白瓶红盖）", "名称残片"])
+def test_unknown_sync_does_not_promote_identity_memory(bridge, name):
+    memory = ReagentMemory(bridge.root_dir)
+    identity = {"试剂名称": name, "CAS号": "64-17-5"}
+    result = {"物化特性类别": "未知类", "判断依据": "无法确认物质身份"}
+    memory.record_workbuddy_result("unknown-batch", "1", identity, result, synced=True)
+    memory.record_workbuddy_result("unknown-batch", "1", identity, result, synced=True)
+    rows = memory.list_records(limit=10)
+    assert len(rows) == 1 and rows[0]["reusable"] == 0
+    assert rows[0]["cas"] == ""
 
 
 @pytest.mark.parametrize("name", ["未知药品（白瓶红盖）", "Lot#L2107277"])
@@ -781,8 +833,10 @@ def test_missing_name_with_stable_erp_id_can_be_classified_unknown(bridge):
     rows[0]["判断依据"] = '身份核验：{"status":"unresolved","reason":"名称为空且无CAS或标签资料","source_url":"","searched":true}\n按身份未知规则处理。'
     pd.DataFrame(rows, columns=RESULT_COLUMNS).to_excel(bridge.batch_path(state) / "result.xlsx", index=False)
     client = Client(source)
-    bridge.process(state, client, ReagentMemory(bridge.root_dir), dry_run=False)
+    memory = ReagentMemory(bridge.root_dir)
+    bridge.process(state, client, memory, dry_run=False)
     assert state["items"][0]["status"] == "saved"
+    assert all(not row["reusable"] for row in memory.list_records(limit=10))
 
 
 def test_explicit_unknown_names_write_unknown_without_independent_identity(bridge):

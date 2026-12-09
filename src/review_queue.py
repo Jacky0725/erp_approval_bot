@@ -4,11 +4,13 @@ import re
 import json
 import shutil
 from datetime import datetime
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 from excel_exports import write_excel_atomic
+from review_queue_storage import QueueCheckpoint
 
 
 REVIEW_EVIDENCE_COLUMNS = [
@@ -150,38 +152,59 @@ def canonicalize_review_queue_columns(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 class ReviewQueueMixin:
+    def _log_review_queue(self, message: str) -> None:
+        print(message)
+
+    @contextmanager
+    def manual_review_batch(self):
+        depth = getattr(self, "_review_queue_batch_depth", 0)
+        self._review_queue_batch_depth = depth + 1
+        try:
+            yield
+        finally:
+            self._review_queue_batch_depth = depth
+            if depth == 0:
+                self.flush_manual_review_batch()
+
     def begin_manual_review_batch(self) -> None:
-        """Cache the review workbook so one approval page produces one atomic write."""
+        if isinstance(getattr(self, "_review_queue_batch_frame", None), pd.DataFrame):
+            return
         paths = self.settings.get("paths", {})
         path = self.root_dir / paths.get("review_queue_excel", "data/review_queue.xlsx")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        migrate_pending_review_reasons(path)
+        checkpoint = QueueCheckpoint(path)
+        checkpoint.__enter__()
         try:
-            frame = (
-                canonicalize_review_queue_columns(pd.read_excel(path, dtype=str).fillna(""))
-                if path.exists()
-                else pd.DataFrame()
-            )
-        except Exception:
-            frame = pd.DataFrame()
+            checkpoint.recover()
+            migrate_pending_review_reasons(path)
+            frame = canonicalize_review_queue_columns(pd.read_excel(path, dtype=str).fillna("")) if path.exists() else pd.DataFrame()
+            checkpoint.begin()
+        except BaseException:
+            checkpoint.__exit__(None, None, None)
+            raise
+        self._review_queue_checkpoint = checkpoint
         self._review_queue_batch_path = path
         self._review_queue_batch_frame = frame
         self._review_queue_batch_dirty = False
 
     def flush_manual_review_batch(self) -> int:
         frame = getattr(self, "_review_queue_batch_frame", None)
-        path = getattr(self, "_review_queue_batch_path", None)
-        dirty = bool(getattr(self, "_review_queue_batch_dirty", False))
+        checkpoint = getattr(self, "_review_queue_checkpoint", None)
         try:
-            if dirty and isinstance(frame, pd.DataFrame) and isinstance(path, Path):
-                self.write_excel_with_fallback(frame, path)
-                print(f"Flushed {len(frame)} total manual review row(s) in one batch write: {path}")
+            if getattr(self, "_review_queue_batch_dirty", False) and isinstance(frame, pd.DataFrame):
+                checkpoint.publish(frame, self.write_excel_with_fallback)
+                self._log_review_queue(f"Flushed {len(frame)} total manual review row(s) in one batch write: {checkpoint.path}")
                 return len(frame)
             return 0
         finally:
             self._review_queue_batch_frame = None
             self._review_queue_batch_path = None
             self._review_queue_batch_dirty = False
+            self._review_queue_checkpoint = None
+            if checkpoint is not None:
+                checkpoint.__exit__(None, None, None)
+
+    def _checkpoint_manual_review_batch(self) -> None:
+        self._review_queue_checkpoint.save(self._review_queue_batch_frame)
 
     def clear_manual_review_items_for_list(self, list_number: str) -> None:
         list_number = str(list_number or "").strip()
@@ -323,28 +346,17 @@ class ReviewQueueMixin:
         extracted: dict[str, Any] | None = None,
         classification: dict[str, Any] | None = None,
     ) -> None:
+        if not isinstance(getattr(self, "_review_queue_batch_frame", None), pd.DataFrame):
+            if not getattr(self, "_review_queue_batch_depth", 0):
+                with self.manual_review_batch():
+                    return self.add_manual_review_item(reagent, name_result, reason, search_result, extracted, classification)
+            self.begin_manual_review_batch()
+
         detail_info = getattr(self, "_current_detail_info", None)
         if not detail_info:
             detail_info = {}
 
-        paths = self.settings.get("paths", {})
-        review_queue_path = self.root_dir / paths.get("review_queue_excel", "data/review_queue.xlsx")
-        review_queue_path.parent.mkdir(parents=True, exist_ok=True)
-        migrate_pending_review_reasons(review_queue_path)
-
-        batched_queue = getattr(self, "_review_queue_batch_frame", None)
-        batch_active = isinstance(batched_queue, pd.DataFrame)
-        if batch_active:
-            queue = batched_queue
-        else:
-            try:
-                queue = (
-                    canonicalize_review_queue_columns(pd.read_excel(review_queue_path, dtype=str).fillna(""))
-                    if review_queue_path.exists()
-                    else pd.DataFrame()
-                )
-            except Exception:
-                queue = pd.DataFrame()
+        queue = self._review_queue_batch_frame
 
         list_number = detail_info.get("\u5f53\u524d\u6e05\u5355\u53f7", "")
         chemical_name = reagent.get("\u8bd5\u5242\u540d\u79f0", "")
@@ -422,15 +434,12 @@ class ReviewQueueMixin:
                 evidence_fields,
             )
             if updated:
-                if batch_active:
-                    self._review_queue_batch_frame = queue
-                    self._review_queue_batch_dirty = True
-                    print(f"Queued manual review update: {list_number} / {sequence or chemical_name}")
-                else:
-                    review_queue_path = self.write_excel_with_fallback(queue, review_queue_path)
-                    print(f"Updated manual review queue reason: {review_queue_path}")
+                self._review_queue_batch_frame = queue
+                self._review_queue_batch_dirty = True
+                self._checkpoint_manual_review_batch()
+                self._log_review_queue(f"Queued manual review update: {list_number} / {sequence or chemical_name}")
             else:
-                print(f"Manual review queue already contains search-failure item: {list_number} / {chemical_name}")
+                self._log_review_queue(f"Manual review queue already contains search-failure item: {list_number} / {chemical_name}")
             return
 
         row = {
@@ -453,13 +462,10 @@ class ReviewQueueMixin:
             **evidence_fields,
         }
         queue = pd.concat([queue, pd.DataFrame([row])], ignore_index=True)
-        if batch_active:
-            self._review_queue_batch_frame = queue
-            self._review_queue_batch_dirty = True
-            print(f"Queued search-failure item for manual review: {list_number} / {sequence or chemical_name}")
-        else:
-            review_queue_path = self.write_excel_with_fallback(queue, review_queue_path)
-            print(f"Added search-failure item to manual review queue: {review_queue_path}")
+        self._review_queue_batch_frame = queue
+        self._review_queue_batch_dirty = True
+        self._checkpoint_manual_review_batch()
+        self._log_review_queue(f"Queued search-failure item for manual review: {list_number} / {sequence or chemical_name}")
 
     @staticmethod
     def _update_existing_manual_review_reason(

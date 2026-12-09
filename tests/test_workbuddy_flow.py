@@ -280,7 +280,7 @@ def test_legacy_review_only_batch_unblocks_remaining_rows_without_resending(tmp_
         return {"status": "created_verified", "detail": "ERP verified"}
 
     client = SimpleNamespace(write_enabled=lambda: True, fetch_reagent_detail=lambda _: rows,
-                             match_reagent_list=Mock(side_effect=AssertionError("held row must stay blank")),
+                             match_reagent_list=Mock(side_effect=lambda _: {"changes": [], "records": rows}),
                              save_physicochemical_property_by_id=write, generate_reagent_library_by_id=generate)
     monkeypatch.setattr(approval_flow, "ErpApiClient", lambda *_: client)
 
@@ -316,6 +316,7 @@ def test_legacy_review_only_batch_unblocks_remaining_rows_without_resending(tmp_
     assert rows[19]["物化特性"] == "-"
     bot.run_workbuddy_loop()
     assert len(dispatched) == 1 and writes == libraries == ["21", "22"]
+    client.match_reagent_list.assert_called_once_with("SJ001")
 
 
 @pytest.mark.parametrize("old_status", ["waiting_result", "needs_attention", "operator_stopped"])
@@ -642,14 +643,12 @@ def test_dingtalk_options_preserve_write_mode_and_validate_workbuddy(tmp_path, m
         web_app.dingtalk_run_options()
 
 
-def test_web_actions_are_available_and_pass_through_manager(monkeypatch):
-    from fastapi.testclient import TestClient
+def test_web_actions_are_available_and_pass_through_manager(monkeypatch, run_with_ticket):
     import web_app
     start = Mock(return_value={"started": True})
     monkeypatch.setattr(web_app.manager, "start", start)
-    client = TestClient(web_app.app)
     for action in ("workbuddy_prepare", "workbuddy_import", "workbuddy_loop"):
-        response = client.post("/api/run", data={"action": action, "target_list_numbers": "SJ001"})
+        response = run_with_ticket({"action": action, "target_list_numbers": "SJ001"})
         assert response.status_code == 200
         assert response.json()["started"]
         assert start.call_args.args[0] == action
@@ -661,13 +660,12 @@ def test_web_actions_are_available_and_pass_through_manager(monkeypatch):
     (True, "suggestions", "", False),
     (False, "workbuddy_loop", "", False),
 ])
-def test_web_workbuddy_scope_flag_is_opt_in(monkeypatch, enabled, action, selected, expected):
-    from fastapi.testclient import TestClient
+def test_web_workbuddy_scope_flag_is_opt_in(monkeypatch, enabled, action, selected, expected, run_with_ticket):
     import web_app
     start = Mock(return_value={"started": True})
     monkeypatch.setattr(web_app.manager, "start", start)
     monkeypatch.setattr(web_app, "load_settings", lambda: {"workbuddy": {"freeze_web_todo_scope": enabled}})
-    response = TestClient(web_app.app).post("/api/run", data={
+    response = run_with_ticket({
         "action": action, "target_list_numbers": selected, "process_all_todos": "true",
     })
     assert response.status_code == 200
@@ -709,29 +707,27 @@ def test_recovered_workbuddy_save_is_not_a_new_api_attempt():
     assert summary["api_write_attempt_count"] == 0
 
 
-def test_web_workbuddy_loop_enables_auto_pass_only_in_formal_write_mode(monkeypatch):
-    from fastapi.testclient import TestClient
+def test_web_workbuddy_loop_enables_auto_pass_only_in_formal_write_mode(monkeypatch, run_with_ticket):
     import web_app
     start = Mock(return_value={"started": True})
     monkeypatch.setattr(web_app.manager, "start", start)
     monkeypatch.setenv("APP_DRY_RUN", "false")
     monkeypatch.setattr(web_app, "load_settings", lambda: {"app": {"dry_run": False}, "workbuddy": {}})
-    client = TestClient(web_app.app)
 
-    resp = client.post("/api/run", data={"action": "workbuddy_loop", "approval_write_mode": "generate_library"})
+    resp = run_with_ticket({"action": "workbuddy_loop", "approval_write_mode": "generate_library"})
     assert resp.status_code == 200
     opts = start.call_args.args[1]
     assert opts["WORKBUDDY_AUTO_PASS"] == "true"
     assert opts["AUTO_PASS"] == "true"
 
-    resp = client.post("/api/run", data={"action": "workbuddy_loop", "approval_write_mode": "disabled"})
+    resp = run_with_ticket({"action": "workbuddy_loop", "approval_write_mode": "disabled"})
     assert resp.status_code == 200
     opts = start.call_args.args[1]
     assert opts["WORKBUDDY_AUTO_PASS"] == "false"
     assert opts["AUTO_PASS"] == "false"
 
     monkeypatch.setenv("APP_DRY_RUN", "true")
-    resp = client.post("/api/run", data={"action": "workbuddy_loop", "approval_write_mode": "generate_library"})
+    resp = run_with_ticket({"action": "workbuddy_loop", "approval_write_mode": "generate_library"})
     assert resp.status_code == 200
     opts = start.call_args.args[1]
     assert opts["WORKBUDDY_AUTO_PASS"] == "false"

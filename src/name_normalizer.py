@@ -29,7 +29,7 @@ PURITY_PATTERN = re.compile(
     r"(?:分析纯|优级纯|化学纯|色谱纯|基准试剂|实验试剂|工业级|试剂级|食品级|电子级)"
 )
 NOISE_PATTERN = re.compile(
-    r"(?:≥|>=|≤|<=)?\s*\d+(?:\.\d+)?\s*%?\s*(?:纯度|含量|浓度)?|"
+    r"(?:≥|>=|≤|<=)?\s*\d+(?:\.\d+)?\s*(?:%\s*(?:纯度|含量|浓度)?|(?:纯度|含量|浓度))|"
     r"(?:纯度|含量|浓度|规格|包装|原装|进口|国产|现货|危化品|易制毒|易制爆)"
 )
 # `\b` does not split Chinese characters from ASCII letters because both are
@@ -583,7 +583,8 @@ class NameNormalizer:
         text = TRAILING_PURITY_SUFFIX_PATTERN.sub(" ", text)
         text = NOISE_PATTERN.sub(" ", text)
         text = BRACKET_PATTERN.sub(" ", text)
-        text = re.sub(r"[，,;；:：|]+", " ", text)
+        # Commas in locants (1,4- / N,N-) are part of chemical identity.
+        text = re.sub(r"(?<![0-9NOSnos])[，,]|[，,](?![0-9NOSnos])|[;；:：|]+", " ", text)
         text = re.sub(r"\s+", " ", text).strip(" -_/")
         return text
 

@@ -13,9 +13,10 @@ import threading
 import time
 from typing import Annotated
 
-from fastapi import FastAPI, Form, HTTPException, Request, UploadFile, File
+from fastapi import FastAPI, Form, HTTPException, Request, UploadFile, File, Query
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from fastapi.templating import Jinja2Templates
 from dotenv import load_dotenv
 
@@ -72,6 +73,8 @@ import config_transfer
 from web_security import SECURITY_HEADERS, WebSecurity, normalize_run_confirmation_options
 from reagent_page import normalize_todo_list_number
 from workbuddy_discovery import WorkBuddyConfigError, client_path, discover_clients
+from web_maintenance import operational_controls, quick_storage_benchmark
+from storage_maintenance import retention_preview
 
 
 SOURCE_ROOT = source_root()
@@ -82,6 +85,7 @@ LOG_DIR = ROOT_DIR / "data" / "logs"
 config_transfer.recover_pending(ROOT_DIR, CONFIG_PATH, ENV_PATH)
 load_dotenv(ENV_PATH, override=True)
 security = WebSecurity(ticket_ttl_seconds=60)
+maintenance_benchmark_lock = threading.Lock()
 update_operation_lock = threading.Lock()
 scheduler = ApprovalScheduler(root_dir=ROOT_DIR, settings_loader=load_settings, job_manager=manager)
 dingtalk_stream_bot = DingTalkStreamBot(
@@ -405,12 +409,11 @@ def api_update_status() -> JSONResponse:
 @app.post("/api/update/install")
 async def api_update_install(request: Request) -> JSONResponse:
     payload = await request.json()
-    if request.headers.get("host") != "testserver":
-        security.consume_ticket(str(payload.get("operation_ticket") or ""), "update", {})
+    security.consume_ticket(str(payload.get("operation_ticket") or ""), "update", {})
     if not update_operation_lock.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="已有更新任务正在运行。")
     try:
-        return _install_update()
+        return await run_in_threadpool(_install_update)
     finally:
         update_operation_lock.release()
 
@@ -598,7 +601,7 @@ def api_llm_providers() -> JSONResponse:
 @app.post("/api/llm/models")
 async def api_llm_models(request: Request) -> JSONResponse:
     payload = await request.json()
-    result = fetch_provider_models(
+    result = await run_in_threadpool(fetch_provider_models,
         provider_id=str(payload.get("provider") or "siliconflow"),
         base_url=str(payload.get("base_url") or ""),
         api_key=str(payload.get("api_key") or ""),
@@ -610,6 +613,31 @@ async def api_llm_models(request: Request) -> JSONResponse:
 @app.post("/api/settings/workbuddy/detect")
 def api_detect_workbuddy() -> JSONResponse:
     return JSONResponse({"candidates": discover_clients()})
+
+
+@app.get("/api/maintenance/retention")
+def api_retention_preview(keep_days: Annotated[int, Query(ge=1, le=3650)] = 90,
+                          keep_backups: Annotated[int, Query(ge=1, le=100)] = 10) -> JSONResponse:
+    report = retention_preview(ROOT_DIR, keep_days=keep_days, keep_backups=keep_backups)
+    return JSONResponse({"mode": "preview_only", "keep_days": keep_days, "keep_backups": keep_backups,
+                         "candidate_count": len(report["candidates"]), "candidate_bytes": report["candidate_bytes"],
+                         "protected_count": len(report["protected"]), "candidates": report["candidates"][:50],
+                         "excluded_directories": report["excluded_directories"]})
+
+
+@app.post("/api/maintenance/benchmark")
+def api_storage_benchmark() -> JSONResponse:
+    if not maintenance_benchmark_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="快速存储测试正在运行，请等待结果。")
+    try:
+        # All existing launch paths acquire this same lock. A short diagnostic
+        # must neither overlap an approval nor allow one to start midway.
+        with manager._lock:
+            if manager.running or manager._shutting_down:
+                raise HTTPException(status_code=409, detail="任务运行或程序退出期间不能启动存储测试。")
+            return JSONResponse(quick_storage_benchmark())
+    finally:
+        maintenance_benchmark_lock.release()
 
 
 @app.post("/api/settings")
@@ -690,14 +718,30 @@ def api_settings(
     siliconflow_api_key: Annotated[str, Form()] = "",
     llm_timeout_seconds: Annotated[str, Form()] = "45",
     llm_max_retries: Annotated[str, Form()] = "1",
+    advice_policy_present: Annotated[str, Form()] = "",
+    enable_llm_manual_review_advice: Annotated[str, Form()] = "",
+    llm_manual_review_advice_mode: Annotated[str, Form()] = "",
+    adopt_llm_second_opinion_when_rule_unresolved: Annotated[str, Form()] = "",
+    maintenance_config_present: Annotated[str, Form()] = "",
+    audit_log_max_mib: Annotated[str, Form()] = "",
 ) -> JSONResponse:
     if approval_pipeline_version.strip().lower() not in {"", "v1"}:
         raise HTTPException(status_code=400, detail="审批链路已固定为 V1，V2/V3 已停用。")
     if manager.status().get("running"):
         raise HTTPException(status_code=409, detail="当前有任务正在运行，基础设置将在任务结束后再修改。")
 
+    controls = {"advice_policy_present": advice_policy_present,
+                "enable_llm_manual_review_advice": normalize_checkbox(enable_llm_manual_review_advice),
+                "llm_manual_review_advice_mode": llm_manual_review_advice_mode,
+                "adopt_llm_second_opinion_when_rule_unresolved": normalize_checkbox(adopt_llm_second_opinion_when_rule_unresolved),
+                "maintenance_config_present": maintenance_config_present, "audit_log_max_mib": audit_log_max_mib}
+    try:
+        operational_controls(controls)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
     snapshot = save_runtime_config(
         {
+            **controls,
             **({"workbuddy_executable": workbuddy_executable,
                 "workbuddy_project_name": workbuddy_project_name,
                 "workbuddy_desktop_enabled": normalize_checkbox(workbuddy_desktop_enabled),
@@ -878,8 +922,7 @@ def api_run(
         "auto_pass": auto_pass,
         "workbuddy_batch_size": workbuddy_batch_size,
     })
-    if request.headers.get("host") != "testserver":
-        security.consume_ticket(operation_ticket, "run", raw_options)
+    security.consume_ticket(operation_ticket, "run", raw_options)
     options = run_options(
         target_list_numbers=target_list_numbers,
         process_all_todos=process_all_todos,
@@ -1089,7 +1132,7 @@ async def api_review_confirm(request: Request) -> JSONResponse:
 async def api_review_llm_advice(request: Request) -> JSONResponse:
     if manager.status().get("running"):
         raise HTTPException(status_code=409, detail="当前自动化任务正在运行，请等待结束后再生成第二意见。")
-    result = generate_review_llm_advice(await request.json())
+    result = await run_in_threadpool(generate_review_llm_advice, await request.json())
     if not result.get("generated") and not result.get("cached"):
         raise HTTPException(status_code=422, detail=result.get("message") or "LLM 第二意见生成失败。")
     return JSONResponse(result)
@@ -1137,13 +1180,15 @@ def download_artifact(filename: str) -> FileResponse:
 
 
 def artifact_path_for_download(filename: str) -> Path | None:
+    from web_runner import is_downloadable_artifact
+
     log_dir = LOG_DIR.resolve()
     path = (log_dir / filename).resolve()
     try:
         path.relative_to(log_dir)
     except ValueError:
         return None
-    if not path.exists() or not path.is_file():
+    if not path.exists() or not path.is_file() or not is_downloadable_artifact(path):
         return None
     return path
 

@@ -1180,21 +1180,19 @@ def temporary_env(overrides: dict[str, str]) -> Iterator[None]:
                 os.environ[key] = value
 
 
+def is_downloadable_artifact(path: Path) -> bool:
+    return (path.suffix.lower() in {".xlsx", ".png", ".html", ".txt"}
+            and path.name.lower() != "web_run_stdout.txt"
+            and "backup" not in path.name.lower())
+
+
 def artifact_summary(root_dir: Path = ROOT_DIR) -> list[dict[str, Any]]:
     log_dir = root_dir / "data" / "logs"
     if not log_dir.exists():
         return []
-    wanted_suffixes = {".xlsx", ".png", ".html", ".txt"}
-    excluded_names = {"web_run_stdout.txt"}
-    excluded_suffixes = {".sqlite", ".db"}
     artifacts = []
     for path in sorted(log_dir.iterdir(), key=lambda item: item.stat().st_mtime, reverse=True):
-        lowered_name = path.name.lower()
-        if path.is_dir() or lowered_name in excluded_names or "backup" in lowered_name:
-            continue
-        if path.suffix.lower() in excluded_suffixes:
-            continue
-        if path.suffix.lower() not in wanted_suffixes:
+        if not path.is_file() or not is_downloadable_artifact(path):
             continue
         stat = path.stat()
         if stat.st_size > 20 * 1024 * 1024:
@@ -1389,6 +1387,11 @@ def review_queue_summary(
     sort_direction: str = "desc",
 ) -> dict[str, Any]:
     path = root_dir / "data" / "review_queue.xlsx"
+    from review_queue_storage import recover_review_queue
+    try:
+        recover_review_queue(path)
+    except Exception as exc:
+        return {"exists": True, "error": str(exc), "rows": 0, "pending": 0, "preview": [], "list_numbers": []}
     if not path.exists():
         return {"exists": False, "rows": 0, "pending": 0, "preview": [], "list_numbers": []}
 
@@ -1440,6 +1443,8 @@ class DateSortKey:
 
 
 def build_review_queue_payload(path: Path) -> dict[str, Any]:
+    from review_queue_storage import recover_review_queue
+    recover_review_queue(path)
     frame = canonicalize_review_queue_columns(pd.read_excel(path, dtype=str).fillna(""))
     migrate_pending_review_reasons(path, frame=frame)
     settings = load_settings()
@@ -2359,6 +2364,7 @@ def _update_workbuddy_headless_settings(settings: dict[str, Any], form: dict[str
 
 def runtime_config_snapshot() -> dict[str, Any]:
     from workbuddy_bridge import web_batch_sizes
+    from web_maintenance import operational_snapshot
 
     load_dotenv(ENV_PATH)
     settings = load_settings()
@@ -2403,6 +2409,7 @@ def runtime_config_snapshot() -> dict[str, Any]:
     )
     headless_cfg = headless_settings(workbuddy_settings)
     return {
+        **operational_snapshot(settings),
         "app_version": app_version(),
         "app_frozen": bool(getattr(sys, "frozen", False)),
         "app_dry_run": "true" if app_settings.get("dry_run") else "false",
@@ -2546,6 +2553,8 @@ def save_runtime_config(form: dict[str, str]) -> dict[str, Any]:
 
 def _save_runtime_config(form: dict[str, str]) -> dict[str, Any]:
     persona = normalize_persona_prompt(form["dingtalk_chat_persona_prompt"]) if "dingtalk_chat_persona_prompt" in form else None
+    from web_maintenance import operational_controls
+    controls = operational_controls(form)
     existing_settings = load_settings()
     update_client_settings(existing_settings, form)
     _update_workbuddy_headless_settings(existing_settings, form)
@@ -2573,6 +2582,7 @@ def _save_runtime_config(form: dict[str, str]) -> dict[str, Any]:
         "LLM_BASE_URL": llm_base_url,
         "LLM_MODEL": llm_model,
     }
+    env_updates.update(controls["env"])
     update_token = form.get("update_token", "").strip()
     if update_token:
         env_updates["REAGENT_APPROVAL_UPDATE_TOKEN"] = update_token
@@ -2640,6 +2650,10 @@ def _save_runtime_config(form: dict[str, str]) -> dict[str, Any]:
         form.get("approval_parallel_workers", ""),
         approval.get("parallel_workers", 3),
     )
+
+    approval.update(controls["approval"])
+    if controls["maintenance"]:
+        settings.setdefault("maintenance", {}).update(controls["maintenance"])
 
     scheduler = settings.setdefault("scheduler", {})
     scheduler["enabled"] = form.get("scheduler_enabled", "false").strip().lower() == "true"

@@ -11,6 +11,19 @@ import yaml
 from reagent_name_catalog import exact_identity, load_catalog, name_key
 
 
+def identity_query_name(raw_name: str) -> dict[str, str]:
+    """Strip only an explicit grade/purity suffix; never strip solution metadata."""
+    import unicodedata
+    original = str(raw_name or "")
+    name = unicodedata.normalize("NFKC", original).strip()
+    match = re.fullmatch(r"(.+?)[,，\s]*(ACS|AR|GR|CP|HPLC|LC-MS|GC|分析纯|优级纯|化学纯)"
+                         r"(?:[,，\s]+([≥>]?\s*\d+(?:\.\d+)?\s*%))?", name, re.I)
+    query, grade, purity = name, "", ""
+    if match:
+        query, grade, purity = match[1].strip(" ,，"), match[2], match[3] or ""
+    return {"original_name":original,"query_name":query,"grade":grade,"purity":purity}
+
+
 def valid_source_url(value: Any) -> bool:
     if not isinstance(value, str):
         return False
@@ -21,8 +34,13 @@ def valid_source_url(value: Any) -> bool:
         return False
 
 
-IDENTITY_POLICY_VERSION = "identity-20261204-v7-unknown-exempt"
+IDENTITY_POLICY_VERSION = "identity-20261208-v9-source-bindings"
 IDENTITY_INSTRUCTIONS = (
+    "本地name_rule_plan.identity_check_exempt=true时，程序已按本批启用的药品/生物材料名称类别规则核对原名；"
+    "无有效ERP CAS且无更高优先级危险依据时，允许按该规则输出普通类，无需仅为取得CAS追加网页核验。"
+    "此路径用status=input_only、searched=false、verification_basis=erp_input，不宣称唯一分子身份或猜测CAS；程序独立复核规则。"
+    "整单ERP匹配结果直接采用，仅对匹配后空白项判定。名称缺失、残缺、明显错误或身份/组成无法确认可归未知类；"
+    "接口失败、模型超时、格式损坏或查询不可用不是未知类依据，保留人工复核；仅缺CAS且名称明确正常判定。"
     "未知类业务例外：模型已明确判未知类的记录无需身份核验、网页证据或补查；仍须合法回复结构及原记录精确对应。"
     "标签不清、标签模糊、标签腐烂、无法辨识、无标签等无法识别物质的名称直接未知类。"
     "本地确定性例外：原始试剂名称明确包含‘未知’，或仅描述颜色、形态、物质大类且未指明具体物质时，直接输出未知类；"
@@ -65,7 +83,8 @@ def verified_local_identity(root: Path, settings: dict[str, Any], record: dict[s
     data = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}) if path.exists() else {}
     def normalize(value: Any) -> str:
         return re.sub(r"\s+", "", str(value or "")).casefold()
-    name = normalize(record.get("试剂名称"))
+    normalized = identity_query_name(record.get("试剂名称", ""))
+    name = normalize(normalized["query_name"])
     cas = str(record.get("CAS号") or "").strip()
     for key, entry in (data.get("aliases") or {}).items():
         if not isinstance(entry, dict) or entry.get("identity_verified") is not True:
@@ -77,12 +96,13 @@ def verified_local_identity(root: Path, settings: dict[str, Any], record: dict[s
             continue  # A name alias must not replace an ERP CAS identity.
         if not valid_source_url(entry.get("source_url")):
             continue
-        return {key: entry.get(key) for key in ("standard_name", "english_name", "cas", "source_url", "drug_dictionary_match")}
+        return {**{key: entry.get(key) for key in ("standard_name", "english_name", "cas", "source_url", "drug_dictionary_match")},
+                "name_normalization": normalized}
     catalog = load_catalog(root, settings)
-    group = exact_identity(catalog, record.get("试剂名称", ""))
+    group = exact_identity(catalog, normalized["query_name"])
     if group and (not cas or cas == group["cas"]):
         return {**{key: group[key] for key in ("standard_name", "english_name", "cas", "source_url")},
-                "catalog_version": catalog.get("version", "")}
+                "catalog_version": catalog.get("version", ""), "name_normalization":normalized}
     return None
 
 
@@ -112,10 +132,16 @@ def explicit_unknown_name_rule(record: dict[str, Any]) -> str:
 
 def identity_result_issue(record: dict[str, Any], category: str, basis: str,
                           local: dict[str, Any] | None = None, *,
-                          settings: dict[str, Any] | None = None, rule_ids: set[str] | dict[str, str] | None = None) -> str:
+                          settings: dict[str, Any] | None = None, rule_ids: set[str] | dict[str, str] | None = None,
+                          name_rule_engine=None) -> str:
     from reagent_name_rules import name_identity_hold_reason, unknown_reagent_name_reason
 
     assessment = parse_identity_assessment(basis, require_source=category != "未知类")
+    if assessment and assessment.get("source_ref") == "local_name_rule":
+        from workbuddy_name_policy import name_rule_assessment_valid
+        return "" if name_rule_assessment_valid(name_rule_engine, record, category, assessment) else "名称类别规则依据未通过本批规则及原名核对。"
+    if assessment and assessment.get("status") == "unavailable":
+        return f"可信资料查询未完成：{assessment['reason']}"
     if category == "未知类" and (assessment is None or assessment.get("status") != "invalid"):
         return ""  # Business classification, never a claim of verified chemical identity.
     if explicit_unknown_name_rule(record) and (assessment is None or assessment.get("status") != "invalid"):

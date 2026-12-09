@@ -878,86 +878,95 @@ class WorkBuddyHeadless:
         if os.name == "nt":
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = self._popen(command, **popen_kwargs)
-        if on_pid is not None:
-            on_pid(int(proc.pid))
-
-        stdout_chunks: list[str] = []
-        stderr_chunks: list[str] = []
-        truncated = {"stdout": False}
-
-        def _drain(stream: Any, target: list[str], mark_key: str = "") -> None:
-            if stream is None:
-                return
-            remaining = MAX_CLI_OUTPUT_BYTES
-            try:
-                while True:
-                    chunk = stream.read(65536)
-                    if not chunk:
-                        break
-                    if remaining > 0:
-                        encoded_len = len(chunk.encode("utf-8", errors="replace"))
-                        if encoded_len <= remaining:
-                            target.append(chunk)
-                            remaining -= encoded_len
-                        else:
-                            target.append(chunk[:remaining])
-                            remaining = 0
-                            if mark_key:
-                                truncated[mark_key] = True
-                    elif mark_key:
-                        truncated[mark_key] = True
-            finally:
-                try:
-                    stream.close()
-                except Exception:
-                    pass
-
-        t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks, "stdout"), daemon=True)
-        t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks), daemon=True)
-        t_out.start()
-        t_err.start()
-
-        if proc.stdin is not None:
-            try:
-                proc.stdin.write(stdin_text)
-                proc.stdin.flush()
-            except BrokenPipeError:
-                pass
-            finally:
-                try:
-                    proc.stdin.close()
-                except Exception:
-                    pass
-
-        deadline = time.monotonic() + max(1, int(timeout_seconds))
         try:
-            while proc.poll() is None:
-                if check_stop is not None:
-                    check_stop()
-                else:
-                    if batch_id:
-                        checkpoint("WorkBuddy 无头 CLI 等待结果", batch_id=batch_id)
+            if on_pid is not None:
+                on_pid(int(proc.pid))
+
+            stdout_chunks: list[str] = []
+            stderr_chunks: list[str] = []
+            truncated = {"stdout": False}
+
+            def _drain(stream: Any, target: list[str], mark_key: str = "") -> None:
+                if stream is None:
+                    return
+                remaining = MAX_CLI_OUTPUT_BYTES
+                try:
+                    while True:
+                        chunk = stream.read(65536)
+                        if not chunk:
+                            break
+                        if remaining > 0:
+                            encoded_len = len(chunk.encode("utf-8", errors="replace"))
+                            if encoded_len <= remaining:
+                                target.append(chunk)
+                                remaining -= encoded_len
+                            else:
+                                target.append(chunk[:remaining])
+                                remaining = 0
+                                if mark_key:
+                                    truncated[mark_key] = True
+                        elif mark_key:
+                            truncated[mark_key] = True
+                finally:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+
+            t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks, "stdout"), daemon=True)
+            t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks), daemon=True)
+            t_out.start()
+            t_err.start()
+
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.write(stdin_text)
+                    proc.stdin.flush()
+                except BrokenPipeError:
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+
+            deadline = time.monotonic() + max(1, int(timeout_seconds))
+            try:
+                while proc.poll() is None:
+                    if check_stop is not None:
+                        check_stop()
                     else:
-                        checkpoint("WorkBuddy 无头 CLI 等待结果")
-                if time.monotonic() >= deadline:
+                        if batch_id:
+                            checkpoint("WorkBuddy 无头 CLI 等待结果", batch_id=batch_id)
+                        else:
+                            checkpoint("WorkBuddy 无头 CLI 等待结果")
+                    if time.monotonic() >= deadline:
+                        terminate_process_tree(proc)
+                        raise HeadlessError(
+                            f"CodeBuddy 无头判定超时（>{timeout_seconds}s），已终止子进程树。",
+                            code="timeout",
+                        )
+                    time.sleep(self._poll_interval)
+            except SafeStop:
+                terminate_process_tree(proc)
+                raise
+            finally:
+                if proc.poll() is None:
                     terminate_process_tree(proc)
-                    raise HeadlessError(
-                        f"CodeBuddy 无头判定超时（>{timeout_seconds}s），已终止子进程树。",
-                        code="timeout",
-                    )
-                time.sleep(self._poll_interval)
-        except SafeStop:
-            terminate_process_tree(proc)
-            raise
+                t_out.join(timeout=5)
+                t_err.join(timeout=5)
+
+            if truncated["stdout"]:
+                raise HeadlessError(
+                    f"CodeBuddy 无头输出超出安全上限（>{MAX_CLI_OUTPUT_BYTES} 字节），已拒绝解析。",
+                    code="protocol_error",
+                )
+            return "".join(stdout_chunks), "".join(stderr_chunks), int(proc.returncode or 0)
         finally:
-            t_out.join(timeout=5)
-            t_err.join(timeout=5)
+            if proc.poll() is None:
+                terminate_process_tree(proc)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None and not stream.closed:
+                    stream.close()
             if on_exit is not None and proc.poll() is not None:
                 on_exit()
-
-        if truncated["stdout"]:
-            raise HeadlessError(
-                f"CodeBuddy 无头输出超出安全上限（>{MAX_CLI_OUTPUT_BYTES} 字节），已拒绝解析。",
-                code="protocol_error",
-            )
-        return "".join(stdout_chunks), "".join(stderr_chunks), int(proc.returncode or 0)

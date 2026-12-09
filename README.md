@@ -30,9 +30,13 @@
 
 ### Windows 安装包
 
-发布下载：[GitHub Releases](https://github.com/Jacky0725/erp_approval_bot/releases)。以 Release 页面实际上传的资产为准，Git 标签或仓库 `VERSION` 不代表安装包已发布。当前仓库版本为 **V1.0.3（`1.0.3`）**，采用核心程序与浏览器拆包方案。历史预发布不作为稳定自动更新目标。
+发布下载：[GitHub Releases](https://github.com/Jacky0725/erp_approval_bot/releases)。以 Release 页面实际上传的资产为准，Git 标签或仓库 `VERSION` 不代表安装包已发布。当前仓库版本为 **V1.0.4（`1.0.4`）**，采用核心程序与浏览器拆包方案。历史预发布不作为稳定自动更新目标。
+
+V1.0.4 包含本地管理接口与日志安全修复、证据留存和通知核对、可恢复的复核队列批量写入、精简锁定依赖，以及基础设置中的策略和维护入口。清理预览不删除历史文件，快速存储测试仅使用临时模拟数据。首次判定前优先执行 ERP 整单匹配，随后处理空白项；未知类不自动开放身份记忆复用。停用 H301/H311/H331 组合直接归高毒类的规则，其他毒性阈值及 H330 判据保留。详情及验收边界见 [当前进度](docs/UPDATE_PROGRESS_20261209.md)。
 
 V1.0.3 包含规则优先判定、通用名称目录、有限证据补全、未知类身份核验豁免及 ERP 只读状态核对。普通身份别名不再作为药品词典证据；药品规则仅接受明确的维护标记及来源，乙酸保持常规酸规则。名称正则逐个匹配名称和别名，不将多个名称拼接为一个物质。详见 [当前进度](docs/UPDATE_PROGRESS_20261204.md)。
+
+WorkBuddy 当前处理顺序：新待审批清单先执行一次 ERP 整单一键匹配并直接采用基础库结果，仅对剩余空白项进行批次判定。不再为此比较 ERP 基础库与项目规则；已匹配条目不重新交给模型。名称/组成确实无法确认可归未知类，查询超时、服务不可用或格式/接口故障则保留待处理。未知类模型结果保留审计但不自动作为可复用身份记忆。匹配防重、接口回读及最终通过安全门保持有效；dry-run 不执行匹配写入。
 
 V1.0.2 新增可选 CodeBuddy 无头投递、名称/CAS 身份核验、输入修正后重新判定、水溶液规则及钉钉未通过明细通知，并修复混批清单互相拦截。新安装不会自带已登录的 CodeBuddy CLI，须在目标电脑单独配置，默认仍关闭联动和生产写入。
 
@@ -65,10 +69,14 @@ V1.0 的 WorkBuddy 全量循环从 ERP 读取最新待办，隔离可确认已�
 ```powershell
 python -m venv .venv
 .venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+pip install -r requirements-lock.txt
 python -m playwright install chromium
 Copy-Item .env.example .env
 ```
+
+Windows / Python 3.12 的运行依赖锁定在 `requirements-lock.txt`；测试与打包使用 `pip install -r requirements-dev-lock.txt`。两份锁文件只包含所需依赖闭包，包版本沿用原锁文件。`requirements.txt` / `requirements-dev.txt` 保留直接依赖声明；重新生成锁文件使用 `scripts/lock_dependencies.py`，先在隔离环境验证，不对日常开发环境执行全量 `pip freeze`。
+
+性能维护工具：`scripts/benchmark_storage.py` 使用临时数据库及模拟复核项进行 20/100/500 条基准；`scripts/preview_storage_retention.py --output <报告路径>` 只列清理候选，不删除文件。审批审计 `bot.log` 达到默认 10 MiB 后归档到带时间戳的新文件，旧记录全部保留；可通过 `maintenance.audit_log_max_bytes` 调整，0 表示关闭归档。复核队列仍以 Excel 为对外格式，批处理期间的 `.pending.json` 是可恢复检查点，不应手工删除。
 
 填写 `.env`，保持 `APP_DRY_RUN=true`、`APPROVAL_WRITE_MODE=disabled`、`AUTO_PASS=false`。仓库配置可能包含业务运行参数；开发前同时检查 `config/settings.yaml` 中的调度与 WorkBuddy 写入开关，调试时使用有界面浏览器。然后运行审批建议流程：
 
@@ -81,6 +89,8 @@ python src/main.py
 ```powershell
 python src/web_server_control.py --host 127.0.0.1 --port 8000
 ```
+
+Web 控制入口：总览页的「停止 / 重启控制」可直达运行页的程序控制区；基础设置的「审批与定时」提供 LLM 第二意见生成方式及自动采用开关，「维护与迁移」提供日志归档大小、清理候选预览和 20 条模拟数据的快速存储测试。预览不删除文件，快速测试不访问 ERP 或模型。新增入口需由新版本后端加载；若页面提示尚未加载，请在任务空闲时重启程序并刷新页面。打开页面不会修改现有策略，设置只在点击保存后生效。
 
 需要热重载调试时仍可使用 `python -m uvicorn web_app:app --app-dir src --host 127.0.0.1 --port 8000 --reload`；此模式不提供网页退出或重启，请在终端停止。
 

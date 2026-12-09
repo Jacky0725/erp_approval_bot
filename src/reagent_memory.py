@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import sqlite3
+import os
+from threading import RLock
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
@@ -8,8 +10,12 @@ from pathlib import Path
 from typing import Any
 
 from category_mapper import to_erp_property
-from reagent_name_rules import UNKNOWN_CATEGORY, unknown_reagent_name_reason
+from reagent_name_rules import UNKNOWN_CATEGORY, name_identity_hold_reason, unknown_reagent_name_reason
 from workbuddy_identity import parse_identity_assessment
+
+
+_SCHEMA_LOCK = RLock()
+_SCHEMA_CACHE: dict[tuple[int, str], tuple[int, int, int]] = {}
 
 
 RAW_NAME_KEY = "\u8bd5\u5242\u540d\u79f0"
@@ -49,7 +55,6 @@ class ReagentMemory:
         cleaned_name: str = "",
         raw_name: str = "",
     ) -> dict[str, Any] | None:
-        self._ensure_schema()
         values = {
             "cas": self._norm_cas(cas),
             "standard_name": self._norm(standard_name),
@@ -135,14 +140,14 @@ class ReagentMemory:
         result: dict[str, Any], *, synced: bool = False,
     ) -> None:
         """Retain the batch result and reuse it only after confirmed ERP sync."""
-        self._ensure_schema()
         source = f"workbuddy:{batch_id}:{item_key}"
         now = self._now()
         name = str(identity.get("试剂名称") or "").strip()
         cas = str(identity.get("CAS号") or "").strip()
         assessment = parse_identity_assessment(str(result.get("判断依据") or ""))
         category_consensus = bool(assessment and assessment.get("status") == "category_consensus")
-        if category_consensus:
+        name_rule_only = bool(assessment and assessment.get("verification_basis") == "name_rule")
+        if category_consensus or name_rule_only:
             cas = ""  # Never choose one of the candidate identities for memory.
         category = str(result.get("物化特性类别") or "").strip()
         unresolved = not to_erp_property(category, self.settings)
@@ -152,6 +157,8 @@ class ReagentMemory:
         )
         if category_consensus:
             reason += "\n候选类别一致；身份未唯一确认；不保存候选CAS，不允许自动身份复用。"
+        if name_rule_only:
+            reason += "\n按ERP原名及本地名称类别规则分类；不声称唯一分子身份，不保存CAS。"
         with closing(self._connect()) as conn:
             with conn:
                 existing = conn.execute("SELECT * FROM reagent_memory WHERE source = ? LIMIT 1", (source,)).fetchone()
@@ -172,7 +179,7 @@ class ReagentMemory:
                         (now, now, name, self._norm(name), cas, self._norm_cas(cas), category, reason, source, int(unresolved)),
                     )
                     record_id = int(cursor.lastrowid)
-                if category_consensus:
+                if category_consensus or to_erp_property(category, self.settings) == UNKNOWN_CATEGORY:
                     conn.execute("UPDATE reagent_memory SET cas='', cas_key='', reusable=0 WHERE id=?", (record_id,))
                     return
                 if not synced or unresolved or (existing and existing["conflict"]):
@@ -209,8 +216,8 @@ class ReagentMemory:
                     conflicting.add(int(other["id"]))
         return sorted(conflicting)
 
-    @staticmethod
     def _lookup_candidates_have_category_conflict(
+        self,
         candidates: list[sqlite3.Row],
         lookup_values: dict[str, str],
     ) -> bool:
@@ -218,7 +225,8 @@ class ReagentMemory:
             return False
         categories_by_identity: dict[tuple[str, str], set[str]] = {}
         for candidate in candidates:
-            category = str(candidate["final_category"] or "").strip()
+            raw_category = str(candidate["final_category"] or "").strip()
+            category = to_erp_property(raw_category, self.settings) or raw_category
             if not category:
                 continue
             for field in ("cas", "standard_name", "cleaned_name", "raw_name"):
@@ -237,7 +245,6 @@ class ReagentMemory:
         raw_name: str = "",
         final_category: str = "",
     ) -> dict[str, Any] | None:
-        self._ensure_schema()
         clauses = []
         params: list[Any] = []
         for column, value in {
@@ -266,7 +273,6 @@ class ReagentMemory:
             return dict(row) if row else None
 
     def find_by_id(self, record_id: int) -> dict[str, Any] | None:
-        self._ensure_schema()
         with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT * FROM reagent_memory WHERE id = ?",
@@ -277,6 +283,8 @@ class ReagentMemory:
     def remember_suggestion(self, suggestion: dict[str, Any]) -> bool:
         final_category = str(suggestion.get(FINAL_CATEGORY_KEY) or "").strip()
         if not final_category:
+            return False
+        if final_category == UNKNOWN_CATEGORY and name_identity_hold_reason(suggestion.get(RAW_NAME_KEY, "")):
             return False
         unknown_reason = unknown_reagent_name_reason(
             suggestion.get(RAW_NAME_KEY, ""),
@@ -337,7 +345,6 @@ class ReagentMemory:
         reason: str = "",
     ) -> bool:
         """Store a source-verified identity without creating a category decision."""
-        self._ensure_schema()
         cas_key = self._norm_cas(cas)
         if not cas_key:
             return False
@@ -390,7 +397,6 @@ class ReagentMemory:
         standard_name: str = "",
     ) -> dict[str, Any] | None:
         """Return an identity only when supplied names map to one remembered CAS."""
-        self._ensure_schema()
         clauses, params = [], []
         for column, value in (("raw_name", raw_name), ("cleaned_name", cleaned_name), ("standard_name", standard_name)):
             normalized = self._norm(value)
@@ -417,7 +423,6 @@ class ReagentMemory:
         limit: int = 200,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
-        self._ensure_schema()
         where_sql, params = self._record_filter_sql(
             query=query,
             category=category,
@@ -447,7 +452,6 @@ class ReagentMemory:
         reusable: str = "",
         conflict: str = "",
     ) -> int:
-        self._ensure_schema()
         where_sql, params = self._record_filter_sql(
             query=query,
             category=category,
@@ -462,7 +466,6 @@ class ReagentMemory:
             return int(row["count"] if row else 0)
 
     def list_categories(self) -> list[str]:
-        self._ensure_schema()
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 """
@@ -512,7 +515,6 @@ class ReagentMemory:
         return " AND ".join(clauses), params
 
     def update_record(self, record_id: int, updates: dict[str, Any]) -> dict[str, Any]:
-        self._ensure_schema()
         allowed = {
             "raw_name",
             "cleaned_name",
@@ -585,14 +587,12 @@ class ReagentMemory:
                 return dict(row)
 
     def delete_record(self, record_id: int) -> bool:
-        self._ensure_schema()
         with closing(self._connect()) as conn:
             with conn:
                 cursor = conn.execute("DELETE FROM reagent_memory WHERE id = ?", (int(record_id),))
                 return cursor.rowcount > 0
 
     def delete_conflicting_records(self) -> int:
-        self._ensure_schema()
         with closing(self._connect()) as conn:
             with conn:
                 cursor = conn.execute(
@@ -604,7 +604,6 @@ class ReagentMemory:
                 return int(cursor.rowcount or 0)
 
     def delete_non_reusable_records(self, backup_path: Path) -> int:
-        self._ensure_schema()
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             count = conn.execute("SELECT COUNT(*) FROM reagent_memory WHERE reusable = 0").fetchone()[0]
@@ -618,7 +617,6 @@ class ReagentMemory:
             return int(count)
 
     def deduplicate_conflicting_records(self) -> dict[str, int]:
-        self._ensure_schema()
         deleted = 0
         cleared = 0
         with closing(self._connect()) as conn:
@@ -715,7 +713,6 @@ class ReagentMemory:
         return {"deleted": deleted, "cleared": cleared}
 
     def count_conflicting_records(self) -> int:
-        self._ensure_schema()
         with closing(self._connect()) as conn:
             row = conn.execute(
                 """
@@ -745,7 +742,6 @@ class ReagentMemory:
         track_conflicts: bool = True,
         force_reusable: bool = False,
     ) -> bool:
-        self._ensure_schema()
         final_category = self._normalize_final_category(final_category)
         unknown_reason = unknown_reagent_name_reason(raw_name, cleaned_name, standard_name)
         if unknown_reason:
@@ -1022,65 +1018,88 @@ class ReagentMemory:
         return any(token.lower() in text for token in unsafe_tokens)
 
     def _ensure_schema(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(self._connect()) as conn:
-            with conn:
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS reagent_memory (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        created_at TEXT NOT NULL,
-                        updated_at TEXT NOT NULL,
-                        last_used_at TEXT NOT NULL DEFAULT '',
-                        use_count INTEGER NOT NULL DEFAULT 0,
-                        raw_name TEXT NOT NULL DEFAULT '',
-                        raw_name_key TEXT NOT NULL DEFAULT '',
-                        cleaned_name TEXT NOT NULL DEFAULT '',
-                        cleaned_name_key TEXT NOT NULL DEFAULT '',
-                        standard_name TEXT NOT NULL DEFAULT '',
-                        standard_name_key TEXT NOT NULL DEFAULT '',
-                        cas TEXT NOT NULL DEFAULT '',
-                        cas_key TEXT NOT NULL DEFAULT '',
-                        specification TEXT NOT NULL DEFAULT '',
-                        unit TEXT NOT NULL DEFAULT '',
-                        final_category TEXT NOT NULL DEFAULT '',
-                        confidence REAL NOT NULL DEFAULT 0,
-                        reason TEXT NOT NULL DEFAULT '',
-                        source TEXT NOT NULL DEFAULT '',
-                        url TEXT NOT NULL DEFAULT '',
-                        need_manual_review INTEGER NOT NULL DEFAULT 0,
-                        manual_verified INTEGER NOT NULL DEFAULT 0,
-                        conflict INTEGER NOT NULL DEFAULT 0,
-                        reusable INTEGER NOT NULL DEFAULT 0
-                    )
-                    """
-                )
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS reagent_identity_memory (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        created_at TEXT NOT NULL,
-                        updated_at TEXT NOT NULL,
-                        raw_name TEXT NOT NULL DEFAULT '', raw_name_key TEXT NOT NULL DEFAULT '',
-                        cleaned_name TEXT NOT NULL DEFAULT '', cleaned_name_key TEXT NOT NULL DEFAULT '',
-                        standard_name TEXT NOT NULL DEFAULT '', standard_name_key TEXT NOT NULL DEFAULT '',
-                        cas TEXT NOT NULL DEFAULT '', cas_key TEXT NOT NULL DEFAULT '',
-                        source TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT ''
-                    )
-                    """
-                )
-                conn.execute("CREATE INDEX IF NOT EXISTS idx_reagent_identity_memory_cas ON reagent_identity_memory(cas_key)")
-                conn.execute("CREATE INDEX IF NOT EXISTS idx_reagent_identity_memory_names ON reagent_identity_memory(raw_name_key, cleaned_name_key, standard_name_key)")
-                for column in ("cas_key", "standard_name_key", "cleaned_name_key", "raw_name_key"):
-                    conn.execute(f"CREATE INDEX IF NOT EXISTS idx_reagent_memory_{column} ON reagent_memory({column})")
+        with closing(self._connect()):
+            pass
+
+    @staticmethod
+    def _create_schema(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS reagent_memory (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_used_at TEXT NOT NULL DEFAULT '',
+                use_count INTEGER NOT NULL DEFAULT 0,
+                raw_name TEXT NOT NULL DEFAULT '',
+                raw_name_key TEXT NOT NULL DEFAULT '',
+                cleaned_name TEXT NOT NULL DEFAULT '',
+                cleaned_name_key TEXT NOT NULL DEFAULT '',
+                standard_name TEXT NOT NULL DEFAULT '',
+                standard_name_key TEXT NOT NULL DEFAULT '',
+                cas TEXT NOT NULL DEFAULT '',
+                cas_key TEXT NOT NULL DEFAULT '',
+                specification TEXT NOT NULL DEFAULT '',
+                unit TEXT NOT NULL DEFAULT '',
+                final_category TEXT NOT NULL DEFAULT '',
+                confidence REAL NOT NULL DEFAULT 0,
+                reason TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT '',
+                url TEXT NOT NULL DEFAULT '',
+                need_manual_review INTEGER NOT NULL DEFAULT 0,
+                manual_verified INTEGER NOT NULL DEFAULT 0,
+                conflict INTEGER NOT NULL DEFAULT 0,
+                reusable INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS reagent_identity_memory (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                raw_name TEXT NOT NULL DEFAULT '', raw_name_key TEXT NOT NULL DEFAULT '',
+                cleaned_name TEXT NOT NULL DEFAULT '', cleaned_name_key TEXT NOT NULL DEFAULT '',
+                standard_name TEXT NOT NULL DEFAULT '', standard_name_key TEXT NOT NULL DEFAULT '',
+                cas TEXT NOT NULL DEFAULT '', cas_key TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_reagent_identity_memory_cas ON reagent_identity_memory(cas_key)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_reagent_identity_memory_names ON reagent_identity_memory(raw_name_key, cleaned_name_key, standard_name_key)")
+        for column in ("cas_key", "standard_name_key", "cleaned_name_key", "raw_name_key"):
+            conn.execute(f"CREATE INDEX IF NOT EXISTS idx_reagent_memory_{column} ON reagent_memory({column})")
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout = 15000")
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA foreign_keys = ON")
-        return conn
+        # abspath is lexical. Path.resolve() performs extra Windows filesystem
+        # probes on every short-lived connection; inode + schema_version below
+        # already detect actual database replacement and schema changes.
+        path = Path(os.path.abspath(self.path))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(path, timeout=15.0)
+        try:
+            conn.row_factory = sqlite3.Row
+            # sqlite3's timeout already installs busy_timeout=15000. Foreign
+            # keys are connection-local; WAL and tables are database-local.
+            conn.execute("PRAGMA foreign_keys = ON")
+            with _SCHEMA_LOCK:
+                stat = path.stat()
+                version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+                identity = (stat.st_dev, stat.st_ino, version)
+                key = (os.getpid(), os.path.normcase(str(path)))
+                if _SCHEMA_CACHE.get(key) != identity:
+                    conn.execute("PRAGMA journal_mode = WAL")
+                    with conn:
+                        self._create_schema(conn)
+                    stat = path.stat()
+                    version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+                    _SCHEMA_CACHE[key] = (stat.st_dev, stat.st_ino, version)
+            return conn
+        except BaseException:
+            conn.close()
+            raise
 
     @staticmethod
     def _norm(value: Any) -> str:

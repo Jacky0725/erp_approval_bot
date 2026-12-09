@@ -246,6 +246,9 @@
     setSelectValue(runForm, "erp_write_backend", initialRuntime.erp_write_backend);
     setSelectValue(settingsForm, "approval_write_mode", initialRuntime.approval_write_mode);
     setSelectValue(settingsForm, "erp_write_backend", initialRuntime.erp_write_backend);
+    setSelectValue(settingsForm, "llm_manual_review_advice_mode", initialRuntime.llm_manual_review_advice_mode || "batch");
+    setCheckbox(settingsForm, "enable_llm_manual_review_advice", initialRuntime.enable_llm_manual_review_advice);
+    setCheckbox(settingsForm, "adopt_llm_second_opinion_when_rule_unresolved", initialRuntime.adopt_llm_second_opinion_when_rule_unresolved);
     setCheckbox(runForm, "process_all_todos", initialRuntime.process_all_todos);
     setCheckbox(runForm, "auto_pass", initialRuntime.auto_pass);
     setCheckbox(settingsForm, "process_all_todos", initialRuntime.process_all_todos);
@@ -973,8 +976,101 @@
       setText("#settingsSaveState", "有未保存更改");
       setClass("#settingsSaveState", "save-state");
     }
+    const maintenanceControlsAvailable = initialRuntime.web_maintenance_controls_available === true;
+    if (!maintenanceControlsAvailable) {
+      for (const selector of ["#settingsAdvicePolicy", "#settingsAuditLog"]) {
+        const section = document.querySelector(selector);
+        section?.classList.add("maintenance-unavailable");
+        section?.querySelectorAll("input, select").forEach((field) => { field.disabled = true; });
+      }
+      for (const id of ["#auditLogSettingsHint", "#retentionPreviewStatus", "#storageBenchmarkStatus"]) {
+        setText(id, "当前控制台尚未加载新入口，请在任务空闲时重启程序并刷新页面。");
+      }
+      setDisabled("#previewRetentionButton", true);
+      setDisabled("#runStorageBenchmarkButton", true);
+    }
+    function updateAdvicePolicyHint() {
+      if (!maintenanceControlsAvailable) {
+        setText("#advicePolicyHint", "当前控制台尚未加载策略入口，请重启程序并刷新页面；现有策略保持不变。");
+        return;
+      }
+      const mode = settingsForm?.elements.namedItem("llm_manual_review_advice_mode")?.value;
+      const enabled = settingsForm?.elements.namedItem("enable_llm_manual_review_advice")?.checked;
+      setText("#advicePolicyHint", mode === "on_demand"
+        ? "当前选择按需生成：审批运行期间不会自动生成第二意见，请在人工复核页点击生成。"
+        : enabled ? "运行时会为待复核项生成第二意见；是否自动采用由右侧开关决定。"
+        : "运行期间自动生成已关闭；人工复核页的按需操作仍可使用。");
+    }
+    settingsForm?.querySelector('[name="llm_manual_review_advice_mode"]')?.addEventListener("change", updateAdvicePolicyHint);
+    settingsForm?.querySelector('[name="enable_llm_manual_review_advice"]')?.addEventListener("change", updateAdvicePolicyHint);
+    updateAdvicePolicyHint();
+
+    let storageBenchmarkRunning = false;
+    let maintenanceTaskRunning = false;
+    function storageBytes(value) {
+      const bytes = Math.max(0, Number(value) || 0);
+      return bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MiB`
+        : bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : `${bytes} B`;
+    }
+    on("#previewRetentionButton", "click", async (event) => {
+      const button = event.currentTarget;
+      const days = document.querySelector("#retentionKeepDays");
+      const backups = document.querySelector("#retentionKeepBackups");
+      if (!days.reportValidity() || !backups.reportValidity()) return;
+      button.disabled = true;
+      document.querySelector("#retentionPreviewResults").hidden = true;
+      setText("#retentionPreviewStatus", "正在读取文件信息，仅生成预览...");
+      try {
+        const params = new URLSearchParams({keep_days: days.value, keep_backups: backups.value});
+        const {response, payload} = await fetchDashboardJSON(`/api/maintenance/retention?${params}`);
+        if (!response.ok) throw new Error(apiErrorMessage(payload));
+        setText("#retentionPreviewStatus", payload.candidate_count
+          ? `候选 ${payload.candidate_count} 项，共 ${storageBytes(payload.candidate_bytes)}；另有 ${payload.protected_count} 项保留。未删除任何文件。`
+          : `没有符合条件的候选；${payload.protected_count} 项保留。未删除任何文件。`);
+        document.querySelector("#retentionPreviewTable").innerHTML = (payload.candidates || []).map((row) =>
+          `<tr><td class="maintenance-path">${escapeHtml(row.path)}</td><td>${escapeHtml(storageBytes(row.bytes))}</td><td>${escapeHtml(row.age_days)}</td></tr>`).join("");
+        document.querySelector("#retentionPreviewResults").hidden = !payload.candidate_count;
+      } catch (error) {
+        setText("#retentionPreviewStatus", `预览失败：${String(error.message || error)}`);
+      } finally {
+        button.disabled = false;
+      }
+    });
+    on("#runStorageBenchmarkButton", "click", async () => {
+      if (!maintenanceControlsAvailable || storageBenchmarkRunning || maintenanceTaskRunning) return;
+      storageBenchmarkRunning = true;
+      setDisabled("#runStorageBenchmarkButton", true);
+      document.querySelector("#storageBenchmarkResults").hidden = true;
+      setText("#storageBenchmarkStatus", "正在测试 20 条模拟数据，请稍候；未调用 ERP 或模型...");
+      try {
+        const {response, payload} = await fetchDashboardJSON("/api/maintenance/benchmark", {method: "POST"}, 60000);
+        if (!response.ok) throw new Error(apiErrorMessage(payload));
+        document.querySelector("#storageBenchmarkTable").innerHTML =
+          `<tr><td>记忆查询</td><td>${(Number(payload.memory.elapsed_ms) || 0).toFixed(1)} ms</td><td>${escapeHtml(payload.memory.matched_rows)} 条匹配，${escapeHtml(payload.memory.connections)} 次连接</td></tr>` +
+          `<tr><td>复核队列</td><td>${(Number(payload.queue.elapsed_ms) || 0).toFixed(1)} ms</td><td>${escapeHtml(payload.queue.rows)} 条记录，${escapeHtml(payload.queue.excel_writes)} 次 Excel 发布</td></tr>`;
+        document.querySelector("#storageBenchmarkResults").hidden = false;
+        setText("#storageBenchmarkStatus", "测试完成：仅使用临时目录中的模拟数据。结果不代表整单审批速度。");
+      } catch (error) {
+        setText("#storageBenchmarkStatus", `测试未完成：${String(error.message || error)}`);
+      } finally {
+        storageBenchmarkRunning = false;
+        setDisabled("#runStorageBenchmarkButton", !maintenanceControlsAvailable || maintenanceTaskRunning);
+      }
+    });
+
     settingsForm?.addEventListener("input", markSettingsDirty);
     settingsForm?.addEventListener("change", markSettingsDirty);
+    settingsForm?.addEventListener("invalid", (event) => {
+      const section = event.target.closest(".settings-section");
+      if (!section) return;
+      document.querySelector(`[data-settings-tab="${section.dataset.settingsGroup}"]`)?.click();
+      section.classList.remove("settings-section-collapsed");
+      const toggle = section.querySelector(".settings-section-toggle");
+      if (toggle) {
+        toggle.textContent = "收起";
+        toggle.setAttribute("aria-expanded", "true");
+      }
+    }, true);
     document.querySelectorAll(".settings-jump a").forEach((link) => {
       link.addEventListener("click", () => {
         document.querySelector(link.hash + ".settings-section-collapsed .settings-section-toggle")?.click();
@@ -1131,6 +1227,24 @@
         '"': "&quot;",
         "'": "&#39;",
       }[char]));
+    }
+
+    function highlightLogText(value, keyword) {
+      const text = String(value ?? "");
+      if (!keyword) return escapeHtml(text);
+      const pattern = new RegExp(`(${keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, "gi");
+      return text.split(pattern).map((part, index) => index % 2
+        ? `<mark class="log-highlight">${escapeHtml(part)}</mark>`
+        : escapeHtml(part)).join("");
+    }
+
+    function safeSourceUrl(value) {
+      try {
+        const url = new URL(String(value || "").trim());
+        return ["http:", "https:"].includes(url.protocol) ? url.href : "";
+      } catch {
+        return "";
+      }
     }
 
     function tableEmptyHtml(colspan, title, text = "") {
@@ -1361,8 +1475,9 @@
         ["遇水反应", row.water_reactive],
         ["爆炸风险", row.explosive_risk],
       ].filter((item) => item[1] !== undefined && item[1] !== null && String(item[1]).trim() !== "");
-      const sourceLink = row.source_url
-        ? `<a href="${escapeHtml(row.source_url)}" target="_blank" rel="noreferrer">来源链接</a>`
+      const sourceUrl = safeSourceUrl(row.source_url);
+      const sourceLink = sourceUrl
+        ? `<a href="${escapeHtml(sourceUrl)}" target="_blank" rel="noopener noreferrer">来源链接</a>`
         : "";
       const parseJson = (value) => {
         try { return value ? JSON.parse(value) : null; } catch (_) { return null; }
@@ -2492,11 +2607,7 @@
             : /\[flow\]|start |end /.test(lower)
               ? "log-line log-line-stage"
               : "log-line";
-        let escaped = escapeHtml(line);
-        if (keyword) {
-          const safeRe = new RegExp(`(${keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, "gi");
-          escaped = escaped.replace(safeRe, '<mark class="log-highlight">$1</mark>');
-        }
+        const escaped = highlightLogText(line, keyword);
         return `<div class="${cls}"><span class="log-line-num">${idx + 1}</span><span>${escaped}</span></div>`;
       }).join("");
       box.innerHTML = html;
@@ -2714,6 +2825,10 @@
       setClass("#runBadge", status.running ? "badge running" : (status.success === false ? "badge failed" : (status.success === true ? "badge succeeded" : "badge")));
       setDisabled("#stopRunButton", !status.running);
       const programControl = data.program_control || {};
+      maintenanceTaskRunning = !!status.running;
+      setDisabled("#runStorageBenchmarkButton", !maintenanceControlsAvailable || storageBenchmarkRunning || maintenanceTaskRunning);
+      const benchmarkButton = document.querySelector("#runStorageBenchmarkButton");
+      if (benchmarkButton) benchmarkButton.title = maintenanceTaskRunning ? "请等待审批任务结束后再测试" : "仅测试临时模拟数据";
       const programBusy = status.running || programControl.pending_workbuddy;
       setDisabled("#restartRunButton", !programControl.available || programBusy);
       setDisabled("#exitProgramButton", !programControl.available || programBusy);
