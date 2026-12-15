@@ -387,7 +387,7 @@ def test_dispatch_state_distinguishes_preflight_from_uncertain_submit(tmp_path, 
     path.mkdir(parents=True)
     (path / "prompt.txt").write_text("batch abc", encoding="utf-8")
     bridge.save(state)
-    monkeypatch.setattr(WorkBuddyBridge, "check_before_dispatch", lambda self, state, client: [])
+    monkeypatch.setattr(WorkBuddyBridge, "check_before_dispatch", lambda self, state, client, **kwargs: [])
     def send(self, prompt, *, batch_id=None, before_submit):
         if submit_started:
             before_submit()
@@ -504,7 +504,7 @@ def test_dingtalk_loop_freezes_scope_across_batches(tmp_path, monkeypatch):
         scopes.append([r["试剂清单号"] for r in records])
         return state if len(scopes) == 1 else None
     monkeypatch.setattr(WorkBuddyBridge, "prepare", prepare)
-    monkeypatch.setattr(WorkBuddyBridge, "reconcile_unsent_batch", lambda *a: False)
+    monkeypatch.setattr(WorkBuddyBridge, "reconcile_unsent_batch", lambda *a, **kw: False)
     monkeypatch.setattr(WorkBuddyBridge, "process", lambda *a, **kw: None)
     monkeypatch.setattr(WorkBuddyBridge, "load_results", lambda self, state: state.update(status="imported", result_sha256="test"))
     monkeypatch.setattr(WorkBuddyDesktop, "wait_for_batch_completion", lambda *a: None)

@@ -10,6 +10,11 @@ from reagent_identity import ReagentIdentityResolver
 from reagent_name_rules import direct_unknown_name_reason
 from rule_engine import RuleEngine
 
+CONTAINER_RULE_IDS = frozenset({
+    "BUS-NOR-EMPTY-BOTTLE-001",
+    "BUS-NOR-NONREAGENT-CONTAINER-001",
+})
+
 NAME_RULE_IDS = frozenset({
     "BUS-NOR-BIO-CULTURE-001", "BUS-NOR-BIO-MACRO-001", "BUS-NOR-BIO-BUFFER-001",
     "BUS-NOR-DRUG-DICT-001", "BUS-NOR-DRUG-FORM-KEYWORDS-001",
@@ -22,8 +27,18 @@ NAME_RULE_IDS = frozenset({
 
 def name_rule_decision(engine: RuleEngine, record: dict[str, Any], evidence: str = "") -> dict | None:
     name = str(record.get("试剂名称") or "").strip()
+    cas = str(record.get("CAS号") or "").strip()
+    if not name or direct_unknown_name_reason(name):
+        return None
+    # Enabled non-reagent container overrides (for example, empty bottles)
+    # classify the vessel directly without verifying former contents.
+    container = engine._explicit_non_reagent_container_rule({"reagent_name": name, "cas": cas})
+    if container and container.get("final_category") == "普通类" and not container.get("need_manual_review", True):
+        matched = sorted(set(container.get("matched_rule_ids") or []) & CONTAINER_RULE_IDS)
+        if matched:
+            return {**container, "name_rule_ids": matched}
     # A valid ERP CAS retains its independent source-verification path.
-    if not name or direct_unknown_name_reason(name) or ReagentIdentityResolver.is_valid_cas(str(record.get("CAS号") or "")):
+    if ReagentIdentityResolver.is_valid_cas(cas):
         return None
     info = {"reagent_name": name, "evidence": evidence, "ordinary_evidence_complete": True}
     hits = sorted({rule.rule_id for rule in engine.rules

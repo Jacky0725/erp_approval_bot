@@ -556,14 +556,52 @@
         for (const task of data.tasks || []) {
           const row = document.createElement("tr");
           const details = task.details || {};
-          row.innerHTML = `<td>${escapeHtml(task.task_id.slice(0, 12))}</td><td>${escapeHtml(task.action)}</td><td>${escapeHtml(task.phase)}</td><td>${escapeHtml(String(details.saved ?? "-"))} / ${escapeHtml(String(details.pending_library ?? "-"))}</td><td><label class="check"><input type="checkbox" aria-label="已人工核对 ERP、投递与结果文件">已核对</label></td><td><button type="button">核对恢复</button></td>`;
+          row.innerHTML = `<td>${escapeHtml(task.task_id.slice(0, 12))}</td><td>${escapeHtml(task.action)}</td><td>${escapeHtml(task.phase)}</td><td>${escapeHtml(String(details.saved ?? "-"))} / ${escapeHtml(String(details.pending_library ?? "-"))}</td><td><label class="check"><input type="checkbox" aria-label="已人工核对 ERP、投递与结果文件">已核对</label></td><td><div class="task-state-actions"><button type="button">核对恢复</button></div></td>`;
           const check = row.querySelector("input");
           const button = row.querySelector("button");
+          const actions = row.querySelector(".task-state-actions");
+          const clearButton = document.createElement("button");
+          clearButton.type = "button";
+          clearButton.className = "danger-button";
+          clearButton.textContent = "清除任务状态";
+          clearButton.disabled = controlRunning || !task.can_clear;
+          clearButton.title = task.clear_issue || "仅关闭本地恢复状态；保留 ERP 结果和批次审计";
+          clearButton.addEventListener("click", async () => {
+            if (clearButton.disabled || !(await confirmAction({
+              title: "清除任务状态",
+              message: `清除任务 ${task.task_id.slice(0, 12)}${task.lists?.length ? `（${task.lists.join("、")}）` : ""} 的本地状态？`,
+              detail: "关闭后该旧任务不能再恢复。ERP 分类、试剂库、批次结果及审计文件全部保留；这不代表异常已修复，也不会重新审批或重发操作。",
+              confirmText: "确认清除状态", danger: true,
+            }))) return;
+            clearButton.disabled = true;
+            try {
+              const payload = {task_id: task.task_id, verified: true};
+              const prepared = await controlRequest("/api/tasks/clear/prepare", payload);
+              await controlRequest("/api/tasks/clear", {...payload, revision: prepared.revision, ticket: prepared.ticket});
+              reviewedStoppedTasks.delete(task.task_id);
+              notifyToast("本地任务状态已清除，审批结果和审计记录已保留。", "success");
+              await refreshStatus();
+            } catch (error) {
+              notifyToast(error.message || String(error), "error");
+              clearButton.disabled = controlRunning || !task.can_clear;
+            }
+          });
+          actions.appendChild(clearButton);
           if (task.state === "needs_review" || task.state === "failed") row.cells[2].textContent = `待核对 · ${task.phase}`;
           if (task.lists?.length) row.cells[2].append(` · ${task.lists.join("、")}`);
           if (task.review_issue) {
             row.cells[4].textContent = "待核对";
-            row.cells[5].textContent = task.review_issue;
+            button.remove();
+            const issue = document.createElement("p");
+            issue.className = "muted task-state-note";
+            issue.textContent = task.review_issue;
+            row.cells[5].prepend(issue);
+            body.appendChild(row);
+            continue;
+          }
+          if (task.can_resume === false && !task.can_discard) {
+            button.remove();
+            row.cells[4].textContent = "待核对";
             body.appendChild(row);
             continue;
           }

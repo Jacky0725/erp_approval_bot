@@ -114,11 +114,43 @@ def web_trace(events: list[dict[str, Any]], limit: int = 80000) -> list[dict[str
 
 
 def _untraced_issue(trace: list[dict[str, Any]], assessment: dict[str, Any]) -> str:
-    url = canonical_url(assessment.get("source_url", ""))
-    if url and any(entry.get("retention_truncated") and url in {
-            canonical_url(value) for value in entry.get("reference_urls", [])} for entry in trace):
+    urls = []
+    top = canonical_url(assessment.get("source_url", ""))
+    if top:
+        urls.append(top)
+    for key in ("components", "rule_facts"):
+        entries = assessment.get(key)
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict):
+                    u = canonical_url(entry.get("source_url", ""))
+                    if u:
+                        urls.append(u)
+    if urls and any(entry.get("retention_truncated") and any(url in {
+            canonical_url(value) for value in entry.get("reference_urls", [])} for url in urls) for entry in trace):
         return "evidence_retention_truncated"
     return "untraced_search_evidence"
+
+
+def _assessment_traced(receipts: list[dict[str, Any]], assessment: dict[str, Any],
+                       trace: list[dict[str, Any]], state: dict[str, Any], trace_text: str) -> bool:
+    if assessment.get("source_ref") == "mixture_components":
+        components = assessment.get("components")
+        if not isinstance(components, list) or len(components) < 2 or not receipts:
+            return False
+        from workbuddy_sources import source_cas
+        return all(
+            isinstance(comp, dict) and bool(comp.get("verified_cas"))
+            and any(source_cas(s) == comp.get("verified_cas") for s in resolve_source(receipts, comp))
+            for comp in components
+        )
+    url = str(assessment.get("source_url") or "").rstrip("/").lower()
+    if receipts:
+        return bool(resolve_source(receipts, assessment))
+    return bool(
+        state.get("rule_first_version") != "rule-first-20261208-v2-sources" and url and url in trace_text
+        and _untraced_issue(trace, assessment) != "evidence_retention_truncated"
+    )
 
 
 def _store(bridge: Any, state: dict[str, Any], name: str, value: Any) -> str:
@@ -168,7 +200,10 @@ def bind_rows(bridge: Any, state: dict[str, Any], rows: list[dict], trace: list[
             updated = dict(row)
             tail = row["判断依据"].split("\n",1)
             updated["判断依据"] = "身份核验："+json.dumps(bound,ensure_ascii=False)+"\n"+(tail[1] if len(tail)>1 else "")
-            updated["判断依据"] += f"\n本地来源绑定：{why}；{bound.get('source_id', '')}"
+            bound_ref = bound.get("source_id", "") or ",".join(
+                str(c.get("source_id") or "") for c in (bound.get("components") or []) if isinstance(c, dict)
+            )
+            updated["判断依据"] += f"\n本地来源绑定：{why}；{bound_ref}"
             result.append(updated)
         else:
             result.append(row)
@@ -182,6 +217,21 @@ def _failure(row: dict[str, str], code: str, detail: str) -> dict[str, str]:
     value["物化特性类别"] = "需人工复核"
     value["判断依据"] = "身份核验：" + json.dumps(assessment, ensure_ascii=False) + "\n" + detail
     return value
+
+
+def record_unverified_judgments(bridge: Any, state: dict[str, Any], judgments: list[dict[str, str]],
+                                trace: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Keep the original reply/receipts while skipping the extra query round."""
+    if not state.get("evidence_model_initial_sha256"):
+        state["evidence_model_initial_sha256"] = _store(bridge, state, "evidence_model_initial.json", {
+            "judgments": judgments, "web_trace": trace})
+        bridge.save(state)
+    _store(bridge, state, "evidence_web_initial.json", trace)
+    _store(bridge, state, "source_records.json", source_index(trace))
+    note = ("模型按需检索，程序未追加联网核验。" if state.get("model_solution_judgment")
+            else "本批暂停查询核验，未经查询的模型结论不代表已核验身份。")
+    return [dict(row, 判断依据=row["判断依据"] + "\n" + note)
+            for row in bind_rows(bridge, state, judgments, trace)]
 
 
 def complete_evidence(bridge: Any, state: dict[str, Any], judgments: list[dict[str, str]],
@@ -236,10 +286,7 @@ def complete_evidence(bridge: Any, state: dict[str, Any], judgments: list[dict[s
         if row["物化特性类别"] == "未知类" or row["记录ID"] in local_unknown:
             continue
         assessment = raw_assessment(row["判断依据"])
-        url = str(assessment.get("source_url") or "").rstrip("/").lower()
-        traced = bool(resolve_source(receipts,assessment)) if receipts else bool(
-            state.get("rule_first_version") != "rule-first-20261208-v2-sources" and url and url in trace_text
-            and _untraced_issue(trace, assessment) != "evidence_retention_truncated")
+        traced = _assessment_traced(receipts, assessment, trace, state, trace_text)
         if (assessment.get("status") == "verified" and assessment.get("searched") is True
                 and assessment.get("source_ref") not in {"input.desc", "local_identity"}
                 and not items[row["记录ID"]].get("identity_evidence") and not traced):
@@ -247,6 +294,11 @@ def complete_evidence(bridge: Any, state: dict[str, Any], judgments: list[dict[s
     if prior:
         for key in prior.get("target_keys", []):
             needed.setdefault(key, "repair_interrupted")
+    else:
+        for key, item in items.items():
+            decision = (item.get("aqueous_plan") or {}).get("decision") or {}
+            if decision.get("final_category") and not decision.get("need_manual_review", True):
+                needed.pop(key, None)
     _store(bridge, state, "evidence_web_initial.json", trace)
     if not needed:
         return judgments, {"evidence_repair_count": 0}
@@ -265,6 +317,8 @@ def complete_evidence(bridge: Any, state: dict[str, Any], judgments: list[dict[s
         "target_keys": list(needed), "initial_issues": needed, "started_at": datetime.now().isoformat()}
     bridge.save(state)  # Persist intent before any extra model/network request.
     subset = {**state, "items": [deepcopy(item) for item in state["items"] if item["key"] in needed]}
+    from workbuddy_headless import model_record_ids
+    short_ids = {key: short for short, key in model_record_ids(subset).items()}
     previous = {row["记录ID"]: row for row in judgments if row["记录ID"] in needed}
     groups: dict[str, list[str]] = {}
     for item in subset["items"]:
@@ -274,7 +328,7 @@ def complete_evidence(bridge: Any, state: dict[str, Any], judgments: list[dict[s
         valid_cas = bool(re.fullmatch(r"[0-9]{2,7}-[0-9]{2}-[0-9]", cas)) and sum(
             int(digit) * index for index, digit in enumerate(reversed(digits[:-1]), 1)) % 10 == int(digits[-1])
         group = f"CAS:{cas}" if valid_cas else f"NAME:{item['input']['试剂名称']}"
-        groups.setdefault(group, []).append(item["key"])
+        groups.setdefault(group, []).append(short_ids[item["key"]])
     extra = (
         "【一次证据补全与重新判定】原结果缺少实际身份/分类依据；不要重复原结论。"
         "先复用本批已核验本地身份或下方实际网页工具结果，已有有效证据不再查询。"
@@ -291,7 +345,8 @@ def complete_evidence(bridge: Any, state: dict[str, Any], judgments: list[dict[s
         "引用下方source_records的source_id，URL由程序绑定；rule_facts使用quotes数组逐段原文，不用省略号拼成长引文。"
         "retention_truncated=true表示程序留存截断，并非网站查询失败；所需身份或引文不在保留正文时，"
         "必须用WebSearch/WebFetch重新取得该记录来源回执，不能只重复链接或宣称已核验。"
-        + json.dumps({"lookup_groups": groups, "previous_results": list(previous.values()),
+        + json.dumps({"lookup_groups": groups, "previous_results": [
+                          {**row, "记录ID": short_ids[key]} for key, row in previous.items()],
                       "previous_web_trace": [{"tool":e.get("tool"),"reference_urls":e.get("reference_urls",[])} for e in trace] if receipts else trace,
                       "source_records":receipts}, ensure_ascii=False)
     )
@@ -315,11 +370,9 @@ def complete_evidence(bridge: Any, state: dict[str, Any], judgments: list[dict[s
             issue = evidence_issue(row["判断依据"], items[key].get("identity_evidence"),
                                    record=items[key]["input"], category=row["物化特性类别"], name_rule_engine=name_rule_engine)
             assessment = raw_assessment(row["判断依据"])
-            url = str(assessment.get("source_url") or "").rstrip("/").lower()
-            traced = bool(resolve_source(all_receipts,assessment)) if all_receipts else bool(
-                state.get("rule_first_version") != "rule-first-20261208-v2-sources" and url and url in all_trace
-                and _untraced_issue([*trace, *new_trace], assessment) != "evidence_retention_truncated")
+            traced = _assessment_traced(all_receipts, assessment, [*trace, *new_trace], state, all_trace)
             if (row["物化特性类别"] != "未知类" and assessment.get("status") == "verified" and assessment.get("searched") is True
+                    and assessment.get("source_ref") not in {"input.desc", "local_identity"}
                     and not items[key].get("identity_evidence") and not traced):
                 issue = _untraced_issue([*trace, *new_trace], assessment)
             if issue:

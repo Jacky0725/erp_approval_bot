@@ -68,6 +68,18 @@ def test_web_hazard_and_disabled_rules_are_not_hidden(prepared):
     assert name_rule_decision(disabled, {'试剂名称': '肉汤琼脂'}) is None
 
 
+def test_culture_and_buffer_abbreviations_do_not_match_inside_chemical_names(prepared):
+    _, _, engine = prepared
+    for name in ("异佛尔酮二异氰酸酯(Isophoronediisocyanate,99%)",
+                 "三(2-氨基乙基)胺(Tris(2-Aminoethyl)Amine,99%+)", "Tris (2-carboxyethyl)phosphine",
+                 "4-Aminobenzylboronic acid", "mesitylene"):
+        assert not name_rule_decision(engine, {"试剂名称": name})
+    for name in ("SOC培养基", "LB broth", "RPMI-1640", "1×PBS", "PBS(10X)", "HEPES 1 M", "Tris 1M"):
+        assert name_rule_decision(engine, {"试剂名称": name})
+    buffer = next(rule for rule in engine.rules if rule.rule_id == "BUS-NOR-BIO-BUFFER-001")
+    assert engine._structured_rule_hits(buffer, {"reagent_name": "Tris-HCl缓冲液"})
+
+
 def test_forged_name_rule_id_and_version_do_not_pass_identity(prepared):
     _, state, engine = prepared
     item = state['items'][0]
@@ -106,3 +118,30 @@ def test_name_rule_records_reach_existing_writer_and_reusable_memory(prepared):
     for item in state['items']:
         found = memory.lookup(raw_name=item['input']['试剂名称'])
         assert found['reusable'] == 1 and found['cas'] == ''
+
+
+def test_empty_bottle_and_non_reagent_container_exempt_without_lookup(tmp_path):
+    (tmp_path / 'config').mkdir()
+    shutil.copy2(ROOT / 'config/rules_structured.xlsx', tmp_path / 'config/rules_structured.xlsx')
+    bridge = WorkBuddyBridge(tmp_path, {'workbuddy': {'rule_first': {'enabled': True}}})
+    state = bridge.prepare([
+        {'试剂清单号': 'SJ2', '_erp_record_id': '10', '试剂名称': 'Cycloheximide(空瓶)', 'CAS号': '', '序号': '13', '物化特性': '-'},
+        {'试剂清单号': 'SJ2', '_erp_record_id': '11', '试剂名称': 'Cycloheximide(空瓶)', 'CAS号': '66-81-9', '序号': '14', '物化特性': '-'},
+        {'试剂清单号': 'SJ2', '_erp_record_id': '12', '试剂名称': '空桶', 'CAS号': '', '序号': '15', '物化特性': '-'},
+    ])
+    engine = engine_for(bridge, state)
+    assert all(i['name_rule_plan']['identity_check_exempt'] for i in state['items'])
+    rows = [input_row(i) for i in state['items']]
+    completed, meta = complete_evidence(bridge, state, rows, [], lambda *args: pytest.fail('container override needs no lookup'))
+    assert meta['evidence_repair_count'] == 0
+    results = finalize(bridge, state, completed, [])
+    for item, row in zip(state['items'], results):
+        a = raw_assessment(row['判断依据'])
+        assert row['物化特性类别'] == '普通类'
+        assert a['status'] == 'input_only' and a['source_ref'] == 'local_name_rule' and not a['searched']
+        assert not identity_result_issue(item['input'], '普通类', row['判断依据'], name_rule_engine=engine)
+    assert name_rule_decision(engine, {'试剂名称': '桶内含乙醇', 'CAS号': ''}) is None
+    assert name_rule_decision(engine, {'试剂名称': '试剂瓶', 'CAS号': '64-17-5'}) is None
+    disabled = deepcopy(engine)
+    disabled.rules = [r for r in disabled.rules if r.rule_id != 'BUS-NOR-EMPTY-BOTTLE-001']
+    assert name_rule_decision(disabled, {'试剂名称': 'Cycloheximide(空瓶)', 'CAS号': ''}) is None

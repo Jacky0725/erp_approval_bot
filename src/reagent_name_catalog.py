@@ -59,7 +59,8 @@ def search_hints(catalog: dict[str, Any], name: str) -> dict[str, Any]:
         if len(spelling_key) != len(target_key):
             return False
         differences = [(a, b) for a, b in zip(spelling_key, target_key) if a != b]
-        return len(differences) == 1 and frozenset(differences[0]) in pairs
+        return (1 <= len(differences) <= (2 if len(target_key) >= 5 else 1)
+                and all(frozenset(pair) in pairs for pair in differences))
 
     candidates = []
     for group in catalog.get("verified_groups", []):
@@ -67,7 +68,7 @@ def search_hints(catalog: dict[str, Any], name: str) -> dict[str, Any]:
             candidates.append(group["standard_name"] + preserved_suffix)
     sources = []
     for family, entry in (catalog.get("search_only_families") or {}).items():
-        if key == name_key(family) or spelling_candidate(family):
+        if (key == name_key(family) and not entry.get("spelling_only")) or spelling_candidate(family):
             candidates.extend(item + preserved_suffix for item in entry["names"])
             sources.extend(entry["sources"])
     return ({"candidate_names": list(dict.fromkeys(candidates))[:3], "sources": sources,

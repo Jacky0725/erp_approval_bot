@@ -19,6 +19,7 @@ from playwright.sync_api import sync_playwright
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--page", help="Limit verification to one dashboard page")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     root = Path(__file__).resolve().parents[1]
@@ -47,6 +48,8 @@ def main() -> None:
             logo_page.close()
             for width, height in [(1440, 900), (1280, 800), (390, 844)]:
                 for page_id, definition in pages.items():
+                    if args.page and page_id != args.page:
+                        continue
                     errors, unexpected = [], []
                     state = {"fail": False, "confirmed": 0, "launched": 0, "memory_name": "Demo memory"}
                     review_rows = [
@@ -62,6 +65,8 @@ def main() -> None:
                             return
                         if page_id == "settings" and "422 (Unprocessable Entity)" in msg.text:
                             return  # Deliberate field-validation response below.
+                        if page_id == "run" and "409 (Conflict)" in msg.text:
+                            return  # Deliberate task-state conflict response below.
                         errors.append(msg.text)
 
                     page.on("console", capture_console)
@@ -114,6 +119,18 @@ def main() -> None:
                             route.fulfill(status=422, json={"detail": [
                                 {"loc": ["body", "erp_url"], "msg": "Demo validation error"},
                             ]})
+                        elif request.method == "POST" and path == "/api/tasks/clear/prepare" and page_id == "run":
+                            assert request.post_data_json == {"task_id": "a" * 32, "verified": True}
+                            route.fulfill(json={"ticket": "clear-demo", "revision": "demo-revision"})
+                        elif request.method == "POST" and path == "/api/tasks/clear" and page_id == "run":
+                            assert request.post_data_json == {"task_id": "a" * 32, "verified": True,
+                                                              "ticket": "clear-demo", "revision": "demo-revision"}
+                            state["clear_calls"] = state.get("clear_calls", 0) + 1
+                            if state["clear_calls"] == 1:
+                                route.fulfill(status=409, json={"detail": "任务状态已变化，请刷新后重新确认。"})
+                            else:
+                                state["cleared"] = True
+                                route.fulfill(json={"cleared": True})
                         elif request.method != "GET":
                             unexpected.append(request.method + " " + path)
                             route.abort()
@@ -136,7 +153,12 @@ def main() -> None:
                                 route.fulfill(json={"status": status, "runtime": runtime, "scheduler": {},
                                                     "todo_tasks": {"exists": True, "tasks": [{"list_number": "DEMO001"}]}})
                         elif path == "/api/stopped-tasks":
-                            route.fulfill(json={"tasks": []})
+                            tasks = [] if state.get("cleared") else [{
+                                "task_id": "a" * 32, "action": "workbuddy_loop", "state": "failed",
+                                "phase": "CLI 等待结果", "details": {"saved": 50}, "lists": ["DEMO001"],
+                                "can_clear": True, "review_issue": "旧批次可能已有结果或写入记录，不能直接恢复或作废。",
+                            }]
+                            route.fulfill(json={"tasks": tasks if page_id == "run" else []})
                         elif path == "/api/review_queue":
                             route.fulfill(json={**queue, "exists": True, "rows": 10, "preview": review_rows,
                                                 "pending": len(review_rows), "list_numbers": ["DEMO001"]})
@@ -201,6 +223,21 @@ def main() -> None:
                             assert not page.locator("#sidebarToggle").is_visible()
                             assert all(link.is_visible() for link in page.locator(".sidebar a").all())
                     if page_id == "run":
+                        clear = page.get_by_role("button", name="清除任务状态", exact=True)
+                        clear.wait_for()
+                        page.screenshot(path=str(args.output / f"task-clear-{width}.png"), full_page=True)
+                        clear.click()
+                        assert "ERP" in page.locator("#confirmDialogDetail").inner_text()
+                        page.locator("#confirmDialogCancel").click()
+                        assert not state.get("clear_calls")
+                        clear.click()
+                        page.locator("#confirmDialogAccept").click()
+                        page.locator(".toast-body").filter(has_text="任务状态已变化，请刷新后重新确认。").wait_for()
+                        assert not state.get("cleared")
+                        clear.click()
+                        page.locator("#confirmDialogAccept").click()
+                        page.get_by_text("暂无停止或待核对任务", exact=True).wait_for()
+                        assert state["clear_calls"] == 2
                         restart = page.locator("#restartRunButton")
                         assert restart.is_visible()
                         assert page.locator("#exitProgramButton").is_visible()

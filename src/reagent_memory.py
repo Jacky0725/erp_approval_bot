@@ -137,7 +137,7 @@ class ReagentMemory:
 
     def record_workbuddy_result(
         self, batch_id: str, item_key: str, identity: dict[str, Any],
-        result: dict[str, Any], *, synced: bool = False,
+        result: dict[str, Any], *, synced: bool = False, verified_spelling: dict | None = None,
     ) -> None:
         """Retain the batch result and reuse it only after confirmed ERP sync."""
         source = f"workbuddy:{batch_id}:{item_key}"
@@ -147,8 +147,9 @@ class ReagentMemory:
         assessment = parse_identity_assessment(str(result.get("判断依据") or ""))
         category_consensus = bool(assessment and assessment.get("status") == "category_consensus")
         name_rule_only = bool(assessment and assessment.get("verification_basis") == "name_rule")
-        if category_consensus or name_rule_only:
-            cas = ""  # Never choose one of the candidate identities for memory.
+        mixture_components = bool(assessment and assessment.get("source_ref") == "mixture_components")
+        if category_consensus or name_rule_only or mixture_components:
+            cas = ""  # Never choose one of the candidate or component identities for memory.
         category = str(result.get("物化特性类别") or "").strip()
         unresolved = not to_erp_property(category, self.settings)
         reason = (
@@ -197,6 +198,35 @@ class ReagentMemory:
                     "UPDATE reagent_memory SET reusable=1, need_manual_review=0, updated_at=? WHERE id=?",
                     (now, record_id),
                 )
+                if verified_spelling:
+                    fixed = verified_spelling["name"]
+                    verified_cas = verified_spelling["cas"]
+                    # Same transaction as successful sync. Never overwrite an existing identity.
+                    conn.execute(
+                        """INSERT INTO reagent_identity_memory
+                        (created_at,updated_at,raw_name,raw_name_key,standard_name,standard_name_key,
+                         cas,cas_key,source,url,reason)
+                        SELECT ?,?,?,?,?,?,?,?,'workbuddy_spelling',?,?
+                        WHERE NOT EXISTS (SELECT 1 FROM reagent_identity_memory
+                                          WHERE raw_name_key=? AND standard_name_key=? AND cas_key=?)""",
+                        (now, now, name, self._norm(name), fixed, self._norm(fixed), verified_cas,
+                         verified_cas, verified_spelling["url"], source + ":" + verified_spelling["source_id"],
+                         self._norm(name), self._norm(fixed), verified_cas),
+                    )
+
+    def spelling_hints(self, names: list[str]) -> dict[str, dict]:
+        """One indexed read per batch. Ambiguous histories never supply a suggestion."""
+        keys = {self._norm(n): n for n in names if n}
+        if not keys or not self.path.is_file():
+            return {}
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"""SELECT raw_name_key,standard_name,cas,url FROM reagent_identity_memory
+                    WHERE raw_name_key IN ({','.join('?' for _ in keys)})
+                    GROUP BY raw_name_key
+                    HAVING COUNT(*)=1 AND MAX(source)='workbuddy_spelling'""", tuple(keys)
+            ).fetchall()
+        return {keys[r["raw_name_key"]]: dict(r) for r in rows}
 
     def _identity_conflict_ids(self, conn: sqlite3.Connection, row: sqlite3.Row) -> list[int]:
         category = to_erp_property(str(row["final_category"] or ""), self.settings)

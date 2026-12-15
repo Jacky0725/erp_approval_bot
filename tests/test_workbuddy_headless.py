@@ -71,6 +71,74 @@ def _prepare_isolated_batch(tmp_path: Path) -> tuple[WorkBuddyBridge, dict[str, 
     return bridge, state
 
 
+def test_scoped_loop_isolates_bad_batch_and_processes_later_unclassified_ids(tmp_path, monkeypatch):
+    import approval_flow
+    import workbuddy_reconciliation
+    from browser_bot import BrowserBot
+    from types import SimpleNamespace
+
+    bridge, first = _prepare_isolated_batch(tmp_path)
+    settings = bridge.settings
+    settings["workbuddy"].update(dispatch_mode="headless", write_enabled=True)
+    bot = BrowserBot(settings=settings, root_dir=tmp_path)
+    bot.target_list_numbers = ["SJTEST01"]
+    bot.dry_run_enabled = lambda: False
+    bot.approval_write_mode = lambda: "multi_page"
+    bot.erp_write_backend = lambda: "api_write_with_web_verify"
+    bot.run_after_login_capture = lambda _png, _html, callback: callback(object())
+    rows = [{**item["input"], "物化特性": "", "_erp_parent_state": "wait"} for item in first["items"]]
+    rows.extend({**rows[0], "_erp_record_id": f"rec-{i}", "序号": str(i), "物化特性": category}
+                for i, category in ((3, ""), (4, "普通类"), (5, "")))
+    client = SimpleNamespace(write_enabled=lambda: True, fetch_reagent_detail=lambda _: rows)
+    monkeypatch.setattr(approval_flow, "ErpApiClient", lambda *_: client)
+    monkeypatch.setattr(workbuddy_reconciliation, "reconcile", lambda *_: None)
+    monkeypatch.setattr(WorkBuddyBridge, "check_before_dispatch", lambda *_, **__: [])
+    monkeypatch.setattr(WorkBuddyBridge, "require_safe_continuation", lambda *_: None)
+    monkeypatch.setenv("WORKBUDDY_TARGET_ERP_IDS", "rec-1,rec-2,rec-3,rec-4")
+    sent, written = [], []
+
+    def execute(_self, _bridge, state, **_options):
+        sent.append([item["input"]["_erp_record_id"] for item in state["items"]])
+        if state["batch_id"] == first["batch_id"]:
+            raise wh.BatchResponseError("重复编号 R01", code="protocol_error")
+        return {}
+
+    def process(self, state, *_args, **_options):
+        written.extend(item["input"]["_erp_record_id"] for item in state["items"])
+        state["status"] = "completed"
+        self.save(state)
+
+    monkeypatch.setattr(wh.WorkBuddyHeadless, "execute_batch", execute)
+    monkeypatch.setattr(WorkBuddyBridge, "process", process)
+    bot.run_workbuddy_loop()
+    assert sent == [["rec-1", "rec-2"], ["rec-3"]]
+    assert written == ["rec-3"]
+    isolated = next(batch for batch in bridge.batches() if batch["batch_id"] == first["batch_id"])
+    assert isolated["status"] == "protocol_isolated"
+    assert isolated["response_failure"]["code"] == "protocol_error"
+    with pytest.raises(ValueError, match="禁止导入"):
+        bridge.load_results(isolated)
+
+
+def test_duplicate_review_requires_explicit_request_and_replaces_only_its_own_result(tmp_path):
+    bridge, original = _prepare_isolated_batch(tmp_path)
+    target = original["items"][0]
+    target.update(status="review", error_code="DUPLICATE_CATEGORY_CONFLICT",
+                  result={"物化特性类别": "普通类"})
+    original["items"][1].update(status="saved", result={"物化特性类别": "强反应性"})
+    original["status"] = "review_pending"
+    bridge.save(original)
+    record = target["input"]
+    assert bridge.prepare([record], compact=True) is None
+    bridge.request_review_rejudgment(original["batch_id"], [target["key"]], "用户明确授权")
+    child = bridge.prepare([record], compact=True)
+    assert [item["key"] for item in child["items"]] == [target["key"]]
+    child["items"][0]["result"] = {"物化特性类别": "强反应性"}
+    bridge.save(child)
+    from workbuddy_bridge import rejudged_review_keys
+    assert rejudged_review_keys(bridge.batches()) == {(original["batch_id"], target["key"])}
+
+
 class _FakePopen:
     def __init__(self, *, stdout: str = "", stderr: str = "", returncode: int = 0, delay_seconds: float = 0.0, pid: int = 99999):
         self.pid = pid
@@ -227,8 +295,14 @@ def test_parse_cli_output_classifies_error_types(message: str, expected_code: st
     assert exc.value.code == expected_code
 
 
-def test_execute_batch_passes_long_utf8_stdin_freezes_digest_and_publishes_result(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("require_verification", [True, False])
+def test_execute_batch_passes_long_utf8_stdin_freezes_digest_and_publishes_result(tmp_path: Path, monkeypatch, require_verification) -> None:
     bridge, state = _prepare_isolated_batch(tmp_path)
+    if not require_verification:
+        state["require_query_verification"] = False
+        def unexpected_repair(*args, **kwargs):
+            pytest.fail("optional query verification must skip evidence completion")
+        monkeypatch.setattr(wh, "complete_evidence", unexpected_repair)
     keys = [item["key"] for item in state["items"]]
     fake_stdout = json.dumps([
         {
@@ -247,8 +321,8 @@ def test_execute_batch_passes_long_utf8_stdin_freezes_digest_and_publishes_resul
             "structured_output": {
                 "batch_id": state["batch_id"],
                 "judgments": [
-                    {"记录ID": keys[0], "物化特性类别": "易燃液体", "判断依据": "脱敏依据A"},
-                    {"记录ID": keys[1], "物化特性类别": "普通类", "判断依据": "脱敏依据B"},
+                    {"记录ID": "R02", "物化特性类别": "普通类", "判断依据": "脱敏依据B"},
+                    {"记录ID": "R01", "物化特性类别": "易燃液体", "判断依据": "脱敏依据A"},
                 ],
             },
         },
@@ -268,7 +342,13 @@ def test_execute_batch_passes_long_utf8_stdin_freezes_digest_and_publishes_resul
     meta = adapter.execute_batch(bridge, state, instructions_text=long_instructions, check_stop=lambda: None)
 
     assert meta["duration_ms"] == 800
+    if not require_verification:
+        assert meta["query_verification_required"] is False
+        assert "本批暂不要求查询核验" in fake_proc._stdin_captured
+        assert (bridge.batch_path(state) / "evidence_model_initial.json").exists()
     assert len(fake_proc._stdin_captured.encode("utf-8")) > 40000
+    assert '"记录ID": "R01"' in fake_proc._stdin_captured
+    assert all(key not in fake_proc._stdin_captured for key in keys)
     assert state["dispatch_mode"] == "headless"
     assert state["headless_pid"] == 0
     assert state.get("judgments_sha256")
@@ -279,6 +359,131 @@ def test_execute_batch_passes_long_utf8_stdin_freezes_digest_and_publishes_resul
     bridge.load_results(state)
     categories = {item["input"]["试剂名称"]: item["result"]["物化特性类别"] for item in state["items"]}
     assert categories == {"示例试剂A": "易燃液体", "示例试剂B": "普通类"}
+
+
+def test_model_solution_reuses_exact_groups_without_program_search(tmp_path, monkeypatch):
+    import shutil
+    from workbuddy_pure_lookup import PureEvidenceLookup
+    from workbuddy_decision import engine_for
+    from workbuddy_name_policy import name_rule_decision
+
+    (tmp_path / "config").mkdir()
+    for file in ("rules_structured.xlsx", "reagent_name_catalog.yaml"):
+        shutil.copy2(Path(__file__).resolve().parents[1] / "config" / file, tmp_path / "config" / file)
+    config = _make_fake_cli_env(tmp_path)
+    config.update(dispatch_mode="headless", rule_first={"enabled": True})
+    config["headless"].update(require_query_verification=False, model_solution_judgment=True)
+    bridge = WorkBuddyBridge(tmp_path, {"workbuddy": config})
+    bridge.publish_compact_rules()
+    monkeypatch.setattr(PureEvidenceLookup, "_fetch", lambda *a: pytest.fail("程序不得联网"))
+    monkeypatch.setattr(wh, "_pid_is_alive", lambda _: False)
+    names = ["淀粉溶液", "淀粉溶液", "水溶性淀粉", "10%TMAH水溶液", "四甲基氢氧化铵水溶液(10wt%)",
+             "甲醛溶液(福尔马林,第二瓶)", "四甲基氢氧化铵(Tetramethylammoniumhydroxide)", "淀粉溶液"]
+    records = [{"清单号": "SJ001", "_erp_record_id": str(i), "试剂名称": name,
+                "物化特性": "-", "desc": "浓度3%" if i == 7 else ""} for i, name in enumerate(names)]
+    state = bridge.prepare(records, compact=True)
+    engine = engine_for(bridge, state)
+    assert not name_rule_decision(engine, {"试剂名称": "碳纳米管醇分散剂"})
+    assert not name_rule_decision(engine, {"试剂名称": "聚合抑制剂"})
+    assert name_rule_decision(engine, {"试剂名称": "酶抑制剂"})["name_rule_ids"] == ["BUS-NOR-BIO-MACRO-001"]
+    assert name_rule_decision(engine, {"试剂名称": "蒙脱石散剂"})
+    prompt = wh.build_headless_prompt(state, bridge.batch_path(state))
+    assert "程序不再补查" in prompt and "aqueous_candidate" not in prompt
+    assert not any(i.get("aqueous_plan") for i in state["items"][:3])
+    basis = '身份核验：{"status":"input_only","searched":false,"reason":"ERP名称","source_url":"","verification_basis":"erp_input"}\nBUS-AQUEOUS-PURE-001'
+    calls = []
+
+    def spawn(*args, **kwargs):
+        calls.append(1)
+        rows = [{"记录ID": f"R{i:02d}", "物化特性类别": "普通类", "判断依据": basis} for i in range(1, 8)]
+        return _FakePopen(stdout=json.dumps([
+            {"type": "function_call_result", "name": "Read", "status": "completed",
+             "output": {"type": "text", "text": json.dumps({"source_sha256": state["rules_sha256"]})}},
+            {"type": "result", "subtype": "success", "is_error": False,
+             "structured_output": {"batch_id": state["batch_id"], "judgments": rows}},
+        ], ensure_ascii=False))
+
+    runner = wh.WorkBuddyHeadless(config, popen_factory=spawn)
+    assert runner.execute_batch(bridge, state)["model_rows"] == 7
+    bridge.load_results(state)
+    assert [i["result"]["物化特性类别"] for i in state["items"]] == ["普通类"] * 3 + ["高毒类"] * 4 + ["普通类"]
+    assert state["items"][1]["reused_model_record"] == state["items"][0]["key"]
+    state["items"][0]["status"] = "saved"
+    state["status"] = "completed"
+    bridge.save(state)
+    later = bridge.prepare([{**records[0], "_erp_record_id": "later"}], compact=True)
+    assert runner.execute_batch(bridge, later)["model_rows"] == 0
+    assert calls == [1]
+    bridge.load_results(later)
+    assert later["items"][0]["result"]["物化特性类别"] == "普通类"
+
+
+def test_batch_submits_once_before_missing_solutes_are_queried(tmp_path: Path, monkeypatch) -> None:
+    import shutil
+    from workbuddy_pure_lookup import PureEvidenceLookup
+
+    (tmp_path / "config").mkdir()
+    repo_config = Path(__file__).resolve().parents[1] / "config"
+    for name in ("rules_structured.xlsx", "reagent_name_catalog.yaml"):
+        shutil.copy2(repo_config / name, tmp_path / "config" / name)
+    config = _make_fake_cli_env(tmp_path)
+    config["headless"]["require_query_verification"] = False
+    config["rule_first"] = {"enabled": True}
+    bridge = WorkBuddyBridge(tmp_path, {"workbuddy": config})
+    bridge.publish_compact_rules()
+    calls = []
+
+    def fetch(_self, query, by_cas, cache_key):
+        assert calls == ["cli"]
+        assert by_cas and query == "67-56-1"
+        calls.append("lookup")
+        return {"name": "甲醇", "aliases": ["甲醇"], "cas": query, "evidence": "H225",
+                "source_url": "https://pubchem.ncbi.nlm.nih.gov/compound/887"}
+
+    monkeypatch.setattr(PureEvidenceLookup, "_fetch", fetch)
+    names = ["5%甲醇", "10%甲醇", "树脂水基液", "硫酸水溶液"]
+    records = [{"清单号": "SJ001", "_erp_record_id": str(i), "_erp_parent_state": "wait", "试剂名称": name,
+                "物化特性": "-", **({"spec": 70, "spec_unit_id": [1, "%"]} if i == 4 else {})}
+               for i, name in enumerate(names, 1)]
+    state = bridge.prepare(records, compact=True)
+    assert not calls and len(state["items"]) == 4
+    assert state["items"][0]["aqueous_plan"]["lookup_pending"]
+    rows = [{"记录ID": f"R{i:02d}", "物化特性类别": "需人工复核", "判断依据": "等待规则核对"}
+            for i in range(1, len(state["items"]) + 1)]
+    output = json.dumps([
+        {"type": "function_call_result", "name": "Read", "status": "completed",
+         "output": {"type": "text", "text": json.dumps({"source_sha256": state["rules_sha256"]})}},
+        {"type": "result", "subtype": "success", "is_error": False,
+         "structured_output": {"batch_id": state["batch_id"], "judgments": rows}},
+    ], ensure_ascii=False)
+
+    def spawn(*args, **kwargs):
+        calls.append("cli")
+        return _FakePopen(stdout=output)
+
+    def unexpected_repair(*args, **kwargs):
+        pytest.fail("定向补查不能恢复全量核验")
+
+    monkeypatch.setattr(wh, "complete_evidence", unexpected_repair)
+    monkeypatch.setattr(wh, "_pid_is_alive", lambda _pid: False)
+    wh.WorkBuddyHeadless(config, popen_factory=spawn, poll_interval_seconds=0.05).execute_batch(bridge, state)
+    bridge.load_results(state)
+    assert calls == ["cli", "lookup"]
+    assert [item["result"]["物化特性类别"] for item in state["items"]] == ["易燃液体", "易燃液体", "需人工复核", "常规酸"]
+
+    from reagent_memory import ReagentMemory
+    from types import SimpleNamespace
+
+    writes = []
+
+    def save(record_id, category, identity, record):
+        writes.append((record_id, category))
+        return SimpleNamespace(saved=True, verified=True, detail="模拟 ERP 写后回读一致")
+
+    client = SimpleNamespace(fetch_reagent_detail=lambda _number: records, save_physicochemical_property_by_id=save)
+    bridge.process(state, client, ReagentMemory(tmp_path), dry_run=False)
+    assert writes == [("1", "易燃类"), ("2", "易燃类"), ("4", "常规酸")]
+    assert [item["status"] for item in state["items"]] == ["saved", "saved", "review", "saved"]
 
 
 def test_execute_batch_timeout_and_safe_stop_terminate_process_tree(tmp_path: Path, monkeypatch) -> None:
@@ -516,8 +721,19 @@ def test_approval_flow_headless_recovery_and_failure_isolation(tmp_path: Path, m
     monkeypatch.setattr(workbuddy_desktop.WorkBuddyDesktop, "send", desktop_send)
     monkeypatch.setattr(workbuddy_desktop.WorkBuddyDesktop, "confirm_existing_submission", desktop_send)
 
+    load_results = WorkBuddyBridge.load_results
+    validated = []
+
+    def count_validation(self, current):
+        validated.append(current["batch_id"])
+        return load_results(self, current)
+
+    monkeypatch.setattr(WorkBuddyBridge, "load_results", count_validation)
+
     bot.run_workbuddy_loop()
 
+    assert client.include_workbuddy_formulation is True
+    assert validated == [state["batch_id"]]
     cli_called.assert_not_called()
     desktop_send.assert_not_called()
     reloaded = bridge.batches()[0]
@@ -670,7 +886,9 @@ def test_headless_prompt_preserves_type_desc_list_number_and_strips_file_deliver
             "试剂名称": "盐酸溶液",
             "CAS号": "7647-01-0",
             "type": "分析纯 37%",
-            "desc": "浓盐酸水溶液",
+            "desc": "浓盐酸水溶液；包装 500 mL/瓶；仓库第三排",
+            "spec": 37,
+            "spec_unit_id": [1, "%"],
         }
     ], compact=True)
     assert state is not None
@@ -685,6 +903,8 @@ def test_headless_prompt_preserves_type_desc_list_number_and_strips_file_deliver
     assert "SJ999" in prompt
     assert "分析纯 37%" in prompt
     assert "浓盐酸水溶液" in prompt
+    assert '"规格": "37 %"' in prompt
+    assert "500 mL/瓶" not in prompt and "仓库第三排" not in prompt
     assert state["rules_sha256"] in prompt
     assert "同一清单" in prompt
     assert "WB-EXCEL-v1" not in prompt
@@ -852,9 +1072,9 @@ def test_task_control_and_bridge_recognize_failed_headless_dispatch_and_recheck_
     check_calls: list[str] = []
     orig_check = WorkBuddyBridge.check_before_dispatch
 
-    def _spy_check(self, s, c):
+    def _spy_check(self, s, c, **kwargs):
         check_calls.append(s["batch_id"])
-        return orig_check(self, s, c)
+        return orig_check(self, s, c, **kwargs)
 
     monkeypatch.setattr(WorkBuddyBridge, "check_before_dispatch", _spy_check)
     captured_timeouts: list[int | None] = []

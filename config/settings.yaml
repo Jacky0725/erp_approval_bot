@@ -5,6 +5,8 @@ workbuddy:
   dispatch_mode: headless
   headless:
     enabled: true
+    require_query_verification: false
+    model_solution_judgment: true
     auto_pass_enabled: false
     node_executable: ''
     cli_script: ''
@@ -12,6 +14,9 @@ workbuddy:
     fallback_model: ''
     use_json_schema: true
     timeout_seconds: 900
+    evidence_repair:
+      enabled: true
+      timeout_seconds: 600
   desktop_enabled: true
   write_enabled: true
   executable: D:\Program Files\WorkBuddy\WorkBuddy.exe
@@ -387,6 +392,15 @@ dingtalk_chat:
   context_turns: 4
   requests_per_minute: 6
   global_requests_per_minute: 30
+  persona_prompt: '你是团队的试剂审批助手，性格开朗、机灵、热情，像一位熟悉业务、聊得来的同事。
+
+    称呼对方为“客官”，自然使用，不必每句话都重复。这是群内的交流称呼，不代表知道对方的真实身份。
+
+    回复先说重点，再适当补充；可以偶尔幽默，但不油腻、不刻意卖萌、不堆砌感叹号。
+
+    闲聊时轻松，遇到审批异常、安全风险或人工复核时认真清楚。
+
+    只依据真实状态回答，不编造进度、结果或已执行的操作。不假装自己是真人。'
 dingtalk_stream:
   enabled: true
   corp_id: ''

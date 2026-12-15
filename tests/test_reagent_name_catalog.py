@@ -59,6 +59,8 @@ def test_exact_reviewed_aliases_have_traceable_identity(alias, cas):
 
 
 @pytest.mark.parametrize("original,candidate", [("氟化氨", "氟化铵"), ("氢氧化纳", "氢氧化钠"),
+    ("硫代乙酰氨", "硫代乙酰胺"), ("硫代乙酰铵", "硫代乙酰胺"),
+    ("硫带乙酰胺", "硫代乙酰胺"), ("硫带乙酰铵", "硫代乙酰胺"),
     ("乙酸乙脂", "乙酸乙酯"), ("异丙淳", "异丙醇"), ("依来洛蓝黑", "依来铬蓝黑R"),
     ("氟化氨40%水溶液", "氟化铵40%水溶液")])
 def test_spelling_suggestions_never_become_confirmed_names_or_cas(original, candidate):

@@ -1,4 +1,88 @@
-version: '2026-11-30.1'
+version: '2026-12-15.1'
+# Reviewed pure-substance facts. These do not describe any solution or supplier formulation.
+workbuddy_pure_evidence:
+  - name: 戊二醛
+    aliases: [戊二醛, glutaraldehyde, glutaric dialdehyde]
+    cas: 111-30-8
+    source_url: https://www.sigmaaldrich.com/sds/sial/g7651#page=3
+    evidence: 'Glutaraldehyde component (111-30-8): H330'
+    evidence_note: 'Sigma-Aldrich G7651 SDS 第3节组分分类。按纯溶质规则使用，不代替成品数据。'
+  - name: 羟胺
+    aliases: [羟胺, hydroxylamine]
+    cas: 7803-49-8
+    source_url: https://inchem.org/documents/icsc/icsc/eics0661.htm
+    evidence: 'ICSC 0661 纯品为不稳定爆炸物，受热有爆炸风险（高温爆炸）。'
+    evidence_note: '仅供项目按纯溶质规则比较优先级，不代表水溶液成品的运输或 GHS 分类。'
+  - name: 四氧化锇
+    aliases: [四氧化锇, osmium tetroxide]
+    cas: 20816-12-0
+    source_url: https://www.inchem.org/documents/icsc/icsc/eics0528.htm
+    evidence: 'ICSC 0528 本品是强氧化剂。'
+    evidence_note: '仅确认四氧化锇组分的氧化性，不推断实际溶剂。'
+  - name: 甲醛
+    aliases: [甲醛, formaldehyde]
+    aqueous_label_aliases: [福尔马林, formalin]
+    cas: 50-00-0
+    source_url: 'https://eur-lex.europa.eu/legal-content/EN/TXT/PDF/?uri=CELEX%3A32024R2564#page=15'
+    evidence: 'H330'
+    evidence_note: '福尔马林为甲醛溶液标签。未注明稳定剂时，甲醛依据只确认已列组分的项目类别，不能证明无甲醇或用于推定成品闪点。'
+  - name: 四甲基氢氧化铵
+    aliases: [四甲基氢氧化铵, 氢氧化四甲基铵, tetramethylammonium hydroxide]
+    aqueous_label_aliases: [TMAH]
+    cas: 75-59-2
+    source_url: 'https://www.industrialchemicals.gov.au/sites/default/files/Tetramethylammonium%20hydroxide%20and%20its%20pentahydrate_Human%20health%20tier%20II%20assessment.pdf#page=6'
+    evidence: 'TMAH component: oral LD50 43.5 mg/kg (rat), pure-substance equivalent.'
+    evidence_note: '澳大利亚化学品主管部门报告的纯物质折算值，试验用 25% 水溶液。按项目纯溶质规则使用，非 ERP 这瓶浓度未知成品的实测值。'
+  - name: 三(2-羧乙基)膦
+    aliases: [三(2-羧乙基)膦, 三羧乙基膦, tris(2-carboxyethyl)phosphine]
+    aqueous_label_aliases: [TCEP]
+    cas: 5961-85-3
+    source_url: https://www.sigmaaldrich.com/US/en/product/synthonixcorporation/sy3h7cf2b561
+    supporting_url: https://pubchem.ncbi.nlm.nih.gov/compound/119411
+    evidence: 'Free phosphine identity and supplier hazard statements: H302, H315, H319, H335.'
+    classification_evidence_complete: true
+    evidence_note: '适用于名称所列游离体。未把另售的 TCEP 盐酸盐或 pH 调配产品当成此成品，也未把这些 GHS 代码自动映射为项目刺激性。'
+  - name: 三(2-氨基乙基)胺
+    aliases: [三(2-氨基乙基)胺, tris(2-aminoethyl)amine]
+    named_grade_aliases: ['三(2-氨基乙基)胺(Tris(2-Aminoethyl)Amine,99%+)']
+    cas: 4097-89-6
+    source_url: 'https://www.fishersci.fi/store/msds?countryCode=FI&language=en&partNumber=10175710#page=7'
+    evidence: 'Component: dermal LD50 117 mg/kg (rabbit). Oral LD50 246 mg/kg (rat).'
+    evidence_note: 'SDS 第 11 节列出同一化学实体的组分数据。'
+  - name: 乙醇
+    aliases: [乙醇, ethanol, ethyl alcohol]
+    cas: 64-17-5
+    source_url: https://sds.mcmaster.ca/Ethyl_Alcohol_pure.pdf
+    evidence: 'H225'
+  - name: 丙三醇
+    aliases: [丙三醇, 甘油, glycerol, glycerin, glycerine]
+    cas: 56-81-5
+    source_url: https://www.sigmaaldrich.com/US/en/sds/sial/g9012
+    supporting_url: https://www.merckmillipore.com/INTL/en/product/Glycerol%2CMDA_CHEM-818709
+    evidence: 'GHS: Not a hazardous substance or mixture. Flash point: 199 °C (closed cup).'
+    reviewed_nonhazardous: true
+  - name: 邻苯二甲酸氢钾
+    aliases: [邻苯二甲酸氢钾, 苯二甲酸氢钾, potassium hydrogen phthalate, potassium biphthalate]
+    cas: 877-24-7
+    source_url: https://www.sigmaaldrich.com/US/en/sds/sial/p1088
+    supporting_url: https://www.merckmillipore.com/INTL/en/product/Potassium-hydrogen-phthalate%2CMDA_CHEM-104874
+    evidence: 'GHS: Not a hazardous substance or mixture.'
+    reviewed_nonhazardous: true
+  - name: 四氟硼酸
+    aliases: [四氟硼酸, 氟硼酸, tetrafluoroboric acid, fluoroboric acid, fluoboric acid]
+    cas: 16872-11-0
+    source_url: https://www.spectrumchemical.com/media/sds/F1075_AGHS.PDF#page=7
+    supporting_url: https://chemicalsafety.ilo.org/dyn/icsc/showcard.display?p_card_id=1040&p_lang=zh&p_version=1
+    evidence: 'Fluoroboric acid component: oral LD50 100 mg/kg (rat). H314.'
+    evidence_note: '100 mg/kg 为 SDS 第 11 节四氟硼酸组分数据，该数值不是本条 45% 成品的实测值。BG Chemie 另报小鼠经口低于 50 mg/kg，原试验未交代浓度与纯度，未作可比数据采用。'
+    evidence_note_url: https://www.bgrci.de/fileadmin/BGRCI/Downloads/DL_Praevention/Fachwissen/Gefahrstoffe/TOXIKOLOGISCHE_BEWERTUNGEN/Bewertungen/ToxBew136-E.pdf
+  - name: 磷酸
+    aliases: [磷酸, 正磷酸, phosphoric acid, orthophosphoric acid]
+    cas: 7664-38-2
+    source_url: https://www.sigmaaldrich.com/US/en/sds/sial/phr3222
+    supporting_url: https://www.sigmaaldrich.com/US/en/sds/SIAL/93752
+    evidence: 'Phosphoric acid component: oral LD50 1250 mg/kg (rat). H314.'
+    evidence_note: '组分经口 LD50 来自 50% 水溶液 SDS 第 11 节，腐蚀性说明见两份 SDS。'
 # Exact aliases identify a substance, not its concentration, formulation or hazard category.
 # Misspellings below are search candidates only. Never store them as verified aliases.
 verified_groups:
@@ -88,6 +172,9 @@ verified_groups:
     aliases: [氟化铵, ammonium fluoride]
     source_url: https://pubchem.ncbi.nlm.nih.gov/compound/25516
 confusable_characters:
+  - [胺, 氨]
+  - [胺, 铵]
+  - [代, 带]
   - [氨, 铵]
   - [纳, 钠]
   - [洛, 铬]
@@ -105,6 +192,11 @@ ambiguous_terms:
       - https://pubchem.ncbi.nlm.nih.gov/compound/Triethylamine
       - https://pubchem.ncbi.nlm.nih.gov/compound/Triethanolamine
 search_only_families:
+  硫代乙酰胺:
+    names: [硫代乙酰胺]
+    spelling_only: true
+    scope_confirmed: false
+    sources: [https://www.sigmaaldrich.com/US/en/sds/SIAL/163678]
   依来铬蓝黑:
     names: [依来铬蓝黑R, 依来铬蓝黑B]
     scope_confirmed: false

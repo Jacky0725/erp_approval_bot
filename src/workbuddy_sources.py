@@ -156,6 +156,123 @@ def _identity_name_match(source: dict, name: str) -> bool:
                           r"(?:(?![A-Za-z0-9\u4e00-\u9fff])|(?=的|等))",text))
 
 
+def verified_spelling(record: dict, assessment: dict, index: list[dict]) -> dict | None:
+    """A hit for a proposed name alone doesn't establish what the ERP author meant."""
+    from difflib import SequenceMatcher
+    from reagent_identity import ReagentIdentityResolver
+
+    proposed = assessment.get("spelling_correction")
+    if (not isinstance(proposed, str) or not proposed or len(proposed) > 120
+            or not proposed.isprintable() or not str(record.get("试剂名称", "")).isprintable()):
+        return None
+    raw = normalize_text(record.get("试剂名称", ""))
+    corrected = normalize_text(proposed)
+    cas = str(assessment.get("verified_cas") or "")
+    erp_cas = str(record.get("CAS号") or "").strip()
+    if (not raw or len(raw) > 120 or raw == corrected or len(corrected) < 2
+            or corrected != normalize_text(assessment.get("verified_name", ""))
+            or not ReagentIdentityResolver.is_valid_cas(cas)
+            or erp_cas not in {"", "-", "—", cas}
+            or re.search(r"溶液|混合|水合|无水|浓度|配方|试剂盒|%|hydrate|solution|mixture", raw + "|" + corrected)):
+        return None
+    # Limit persistent learning to small spelling edits. Preserve locants, grades and formulae.
+    edits = [(raw[i:j], corrected[m:n]) for op, i, j, m, n in
+             SequenceMatcher(None, raw, corrected).get_opcodes() if op != "equal"]
+    if (sum(max(len(a), len(b)) for a, b in edits) > (2 if len(corrected) >= 5 else 1)
+            or any(not re.fullmatch(r"[a-z\u4e00-\u9fff]+", a+b) or re.search(r"盐|酸|亚|羟|氯|溴|碘|氟", a+b)
+                   for a, b in edits)):
+        return None
+    receipts = resolve_source(index, assessment)
+    if len(receipts) != 1:
+        return None
+    receipt = receipts[0]
+    if (receipt.get("retention_truncated") or source_cas(receipt) != cas
+            or not _identity_name_match(receipt, corrected)
+            or (erp_cas != cas and not _identity_name_match(receipt, raw))):
+        return None
+    return {"name": proposed.strip(), "cas": cas, "url": receipt["url"], "source_id": receipt["source_id"]}
+
+
+def bind_mixture_components(assessment: dict, record: dict, index: list[dict]) -> tuple[dict, str]:
+    from reagent_identity import ReagentIdentityResolver
+
+    a = dict(assessment)
+    if a.get("status") != "verified" or a.get("searched") is not True:
+        return a, "unchanged"
+    erp_cas = str(record.get("CAS号") or "").strip()
+    top_cas = str(a.get("verified_cas") or "").strip()
+    if ReagentIdentityResolver.is_valid_cas(erp_cas) or ReagentIdentityResolver.is_valid_cas(top_cas):
+        return a, "unchanged"
+
+    raw_components = a.get("components")
+    candidates: list[dict] = []
+    if isinstance(raw_components, list) and raw_components:
+        for entry in raw_components:
+            if not isinstance(entry, dict):
+                return a, "mixture_components_unbound"
+            cas = str(entry.get("verified_cas") or entry.get("cas") or "").strip()
+            if not ReagentIdentityResolver.is_valid_cas(cas):
+                return a, "mixture_components_unbound"
+            candidates.append({
+                "name": str(entry.get("name") or "").strip(),
+                "verified_cas": cas,
+                "refs": [entry],
+            })
+    elif not str(a.get("source_url") or "").strip() and isinstance(a.get("rule_facts"), list):
+        grouped: dict[str, dict] = {}
+        for fact in a["rule_facts"]:
+            if not isinstance(fact, dict):
+                continue
+            cas = str(fact.get("entity_cas") or "").strip()
+            if not ReagentIdentityResolver.is_valid_cas(cas):
+                continue
+            grouped.setdefault(cas, {"name": "", "verified_cas": cas, "refs": []})["refs"].append(fact)
+        candidates = list(grouped.values())
+    else:
+        return a, "unchanged"
+
+    unique_cas = {c["verified_cas"] for c in candidates}
+    if not (2 <= len(candidates) <= 6) or len(unique_cas) != len(candidates):
+        return a, "mixture_components_unbound"
+
+    bound_components = []
+    for comp in candidates:
+        cas = comp["verified_cas"]
+        direct: list[dict] = []
+        for ref in comp["refs"]:
+            for source in resolve_source(index, ref):
+                if source_cas(source) == cas and source not in direct:
+                    direct.append(source)
+        if not direct:
+            return a, "mixture_components_unbound"
+        chosen = direct[0]
+        proposed_name = comp["name"]
+        haystack = normalize_text(chosen["title"] + " " + chosen["text"])
+        if proposed_name and normalize_text(proposed_name) in haystack:
+            final_name = proposed_name
+        else:
+            final_name = str(chosen.get("title") or "").strip() or proposed_name or cas
+        bound_components.append({
+            "name": final_name,
+            "verified_cas": cas,
+            "source_id": chosen["source_id"],
+            "source_url": chosen["url"],
+        })
+
+    a.setdefault("model_identity_reason", a.get("reason", ""))
+    a.update(
+        status="verified",
+        searched=True,
+        verification_basis="verified_web",
+        source_ref="mixture_components",
+        source_url="",
+        verified_cas="",
+        components=bound_components,
+        reason="程序已逐组分绑定独立来源回执（多组分混合物）；未新增联网请求。",
+    )
+    return a, "mixture_component_receipts"
+
+
 def bind_identity(assessment: dict, record: dict, local: dict | None, index: list[dict]) -> tuple[dict, str]:
     a = dict(assessment)
     if a.get("status") not in {"verified", "input_only"}:
@@ -166,6 +283,10 @@ def bind_identity(assessment: dict, record: dict, local: dict | None, index: lis
         a.setdefault("model_identity_reason",a.get("reason", ""))
         a["reason"] = "程序按身份查询名匹配已核验本地资料；ERP原名与等级/纯度信息保留。"
         return a, "verified_local"
+    if not local and a.get("status") == "verified" and a.get("searched") is True:
+        mixed, mixed_why = bind_mixture_components(a, record, index)
+        if mixed_why == "mixture_component_receipts":
+            return mixed, mixed_why
     from workbuddy_identity import identity_query_name
     from reagent_identity import ReagentIdentityResolver
     query = identity_query_name(record.get("试剂名称", ""))["query_name"]

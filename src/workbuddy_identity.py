@@ -36,8 +36,8 @@ def valid_source_url(value: Any) -> bool:
 
 IDENTITY_POLICY_VERSION = "identity-20261208-v9-source-bindings"
 IDENTITY_INSTRUCTIONS = (
-    "本地name_rule_plan.identity_check_exempt=true时，程序已按本批启用的药品/生物材料名称类别规则核对原名；"
-    "无有效ERP CAS且无更高优先级危险依据时，允许按该规则输出普通类，无需仅为取得CAS追加网页核验。"
+    "本地name_rule_plan.identity_check_exempt=true时，程序已按本批启用的药品/生物材料/非试剂容器名称类别规则核对原名；"
+    "无有效ERP CAS（或命中空瓶覆盖规则）且无更高优先级危险依据时，允许按该规则输出普通类，无需仅为取得CAS追加网页核验。"
     "此路径用status=input_only、searched=false、verification_basis=erp_input，不宣称唯一分子身份或猜测CAS；程序独立复核规则。"
     "整单ERP匹配结果直接采用，仅对匹配后空白项判定。名称缺失、残缺、明显错误或身份/组成无法确认可归未知类；"
     "接口失败、模型超时、格式损坏或查询不可用不是未知类依据，保留人工复核；仅缺CAS且名称明确正常判定。"
@@ -106,6 +106,24 @@ def verified_local_identity(root: Path, settings: dict[str, Any], record: dict[s
     return None
 
 
+def valid_mixture_components(components: Any) -> bool:
+    from reagent_identity import ReagentIdentityResolver
+
+    if not isinstance(components, list) or not (2 <= len(components) <= 6):
+        return False
+    seen = set()
+    for comp in components:
+        if not isinstance(comp, dict):
+            return False
+        cas = str(comp.get("verified_cas") or "").strip()
+        source_id = str(comp.get("source_id") or "").strip()
+        if (not ReagentIdentityResolver.is_valid_cas(cas) or cas in seen
+                or not source_id.startswith("src_") or not valid_source_url(comp.get("source_url"))):
+            return False
+        seen.add(cas)
+    return True
+
+
 def parse_identity_assessment(basis: str, *, require_source: bool = True) -> dict[str, Any] | None:
     first = basis.strip().splitlines()[0] if basis.strip() else ""
     if not first.startswith("身份核验："):
@@ -118,7 +136,8 @@ def parse_identity_assessment(basis: str, *, require_source: bool = True) -> dic
             or not isinstance(result.get("searched"), bool) or not isinstance(result.get("reason"), str)
             or not result["reason"].strip() or not isinstance(result.get("source_url"), str)
             or require_source and result["status"] == "verified" and not (valid_source_url(result["source_url"])
-                or result["source_url"] == "" and result.get("source_ref") in {"input.desc", "local_identity"})):
+                or result["source_url"] == "" and (result.get("source_ref") in {"input.desc", "local_identity"}
+                    or result.get("source_ref") == "mixture_components" and valid_mixture_components(result.get("components"))))):
         return {"status": "invalid"}
     return result
 
@@ -133,10 +152,21 @@ def explicit_unknown_name_rule(record: dict[str, Any]) -> str:
 def identity_result_issue(record: dict[str, Any], category: str, basis: str,
                           local: dict[str, Any] | None = None, *,
                           settings: dict[str, Any] | None = None, rule_ids: set[str] | dict[str, str] | None = None,
-                          name_rule_engine=None) -> str:
+                          name_rule_engine=None, require_query_verification: bool = True,
+                          aqueous_plan: dict | None = None, named_pure_plan: dict | None = None) -> str:
     from reagent_name_rules import name_identity_hold_reason, unknown_reagent_name_reason
 
     assessment = parse_identity_assessment(basis, require_source=category != "未知类")
+    if assessment and assessment.get("source_ref") == "local_named_pure_rule":
+        from workbuddy_aqueous import named_pure_assessment, plan_named_pure
+        profile = (named_pure_plan or {}).get("pure")
+        plan = plan_named_pure(name_rule_engine, record, [profile]) if name_rule_engine and profile else None
+        decision = (plan or {}).get("decision") or {}
+        return "" if (plan and decision.get("final_category") == category and not decision.get("need_manual_review", True)
+                      and assessment == named_pure_assessment(plan, name_rule_engine)) else "纯品规则依据未通过核对。"
+    if assessment and assessment.get("source_ref") == "local_aqueous_rule":
+        from workbuddy_aqueous import valid_aqueous_assessment
+        return "" if valid_aqueous_assessment(aqueous_plan, assessment, category, name_rule_engine) else "本批水溶液分类依据或结果未通过核对。"
     if assessment and assessment.get("source_ref") == "local_name_rule":
         from workbuddy_name_policy import name_rule_assessment_valid
         return "" if name_rule_assessment_valid(name_rule_engine, record, category, assessment) else "名称类别规则依据未通过本批规则及原名核对。"
@@ -152,6 +182,12 @@ def identity_result_issue(record: dict[str, Any], category: str, basis: str,
             return ("身份核验结构无效；缺少来源或字段不符合协议。" if status == "invalid"
                     else f"可信资料查询未完成：{assessment['reason']}")
         if status == "input_only" or status == "verified" and assessment.get("verification_basis") in {"erp_input", "model_knowledge", "insufficient"}:
+            if (not require_query_verification and status == "input_only"
+                    and assessment.get("verification_basis") in {"erp_input", "model_knowledge"}
+                    and not assessment.get("searched") and not assessment.get("source_url")
+                    and not assessment.get("source_ref") and not assessment.get("verified_cas")
+                    and not assessment.get("verified_name")):
+                return ""  # Accept a category without claiming verified identity.
             return "仅ERP输入或模型知识，尚无独立核验依据。"
         if status == "category_consensus":
             if local:
@@ -160,6 +196,14 @@ def identity_result_issue(record: dict[str, Any], category: str, basis: str,
         if status == "verified" and assessment.get("source_ref") == "local_identity":
             if not local:
                 return "未提供被引用的已核验本地身份资料。"
+        elif status == "verified" and assessment.get("source_ref") == "mixture_components":
+            from reagent_identity import ReagentIdentityResolver
+            if ReagentIdentityResolver.is_valid_cas(str(record.get("CAS号") or "")):
+                return "ERP已提供有效CAS，应按单一物质核验，不能使用多组分混合路径。"
+            if local:
+                return "已有唯一核验本地身份，不能改用多组分混合路径。"
+            if not assessment.get("searched") or not valid_mixture_components(assessment.get("components")):
+                return "多组分混合物缺少完整的逐组分独立来源回执。"
         elif (status == "verified" and not assessment["source_url"]
                 and str(record.get("desc") or "").strip() in {"", "-", "瓶装", "包装", "未知", "不详"}):
             return "身份核验引用的输入标签或产品资料为空。"

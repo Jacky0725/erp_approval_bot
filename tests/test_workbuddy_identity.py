@@ -13,6 +13,16 @@ def assessment(status="verified", searched=True, source_url="https://example.tes
                                        source_url=source_url, **extra), ensure_ascii=False) + "\n按本批规则判定。"
 
 
+def test_optional_query_verification_accepts_unverified_category_without_claiming_identity():
+    record = {"试剂名称": "乙醇"}
+    basis = assessment("input_only", False, "", verification_basis="model_knowledge")
+    assert identity_result_issue(record, "普通类", basis)
+    assert not identity_result_issue(record, "普通类", basis, require_query_verification=False)
+    for rejected in (assessment("unavailable", False, ""), assessment("ambiguous", False, ""),
+                     assessment("input_only", False, "", verification_basis="model_knowledge", verified_cas="64-17-5")):
+        assert identity_result_issue(record, "普通类", rejected, require_query_verification=False)
+
+
 @pytest.mark.parametrize("name", ["三甲沙林", "Trioxsalen", "4,5′,8-三甲基补骨脂素"])
 def test_verified_trioxsalen_is_available_with_provenance(name):
     root = Path(__file__).resolve().parents[1]

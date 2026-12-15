@@ -129,9 +129,10 @@ class ApprovalFlowMixin:
     def run_workbuddy_loop(self) -> None:
         """Serial batches; the existing process manager provides Stop/kill control."""
         import time
-        from workbuddy_bridge import WorkBuddyBridge, batch_in_scope
+        from workbuddy_bridge import ISOLATED_RESPONSE_FAILURE, WorkBuddyBridge, batch_in_scope, record_identity
         from workbuddy_desktop import WorkBuddyDesktop
         from workbuddy_headless import (
+            BatchResponseError,
             WorkBuddyHeadless,
             recover_frozen_headless_result,
             workbuddy_dispatch_mode,
@@ -144,7 +145,14 @@ class ApprovalFlowMixin:
         active_state = None
         controlled_id = os.getenv("WORKBUDDY_REJUDGMENT_REQUEST_ID", "").strip()
         controlled = bridge.controlled_review_request(controlled_id) if controlled_id else None
+        target_erp_ids = {value.strip() for value in os.getenv("WORKBUDDY_TARGET_ERP_IDS", "").split(",")
+                          if value.strip()}
+        local_aqueous_only = os.getenv("WORKBUDDY_LOCAL_AQUEOUS_ONLY") == "true"
         configured_mode = workbuddy_dispatch_mode(bridge.config)
+        if target_erp_ids and (controlled or configured_mode != "headless"):
+            raise ValueError("按 ERP 明细 ID 限定范围仅支持无头审批，且不能和复核重跑同时使用。")
+        if local_aqueous_only and (not (controlled or target_erp_ids) or configured_mode != "headless"):
+            raise ValueError("纯品本地判定仅限指定明细的无头受控重跑。")
         if not workbuddy_mode_enabled(bridge.config):
             raise RuntimeError("WorkBuddy 自动投递尚未启用；请先完成客户端适配或无头模式配置，或使用准备/导入入口。")
         dry_run = self.dry_run_enabled() or self.approval_write_mode() == "disabled"
@@ -159,6 +167,7 @@ class ApprovalFlowMixin:
         def after_login(page: Page) -> None:
             nonlocal active_state
             client = ErpApiClient(page, self.settings)
+            client.include_workbuddy_formulation = True
             if not dry_run and not client.write_enabled():
                 raise RuntimeError("ERP API 未验证或未启用，禁止 WorkBuddy 回写。")
             memory = ReagentMemory.from_settings(self.settings, self.root_dir)
@@ -185,6 +194,8 @@ class ApprovalFlowMixin:
                 single = str(getattr(self, "target_list_number", "") or "").strip()
                 if single and single not in numbers:
                     numbers.append(single)
+                if target_erp_ids and len(numbers) != 1:
+                    raise ValueError("按 ERP 明细 ID 处理必须指定一张清单。")
                 if not numbers:
                     if not self._truthy(os.getenv("PROCESS_ALL_TODOS", "false")):
                         raise RuntimeError("请先选择清单或勾选处理全部待办。")
@@ -206,7 +217,7 @@ class ApprovalFlowMixin:
                     raise ValueError("所选清单与受控重跑范围不一致，未执行。")
                 scope = set(numbers)
                 batches = bridge.batches()
-                if not dry_run:
+                if not dry_run and not target_erp_ids:
                     from workbuddy_reconciliation import reconcile
                     for old in batches:
                         if old["status"] in {"needs_attention", "review_pending"} and not old.get("operator_stop_task") and any(
@@ -217,6 +228,7 @@ class ApprovalFlowMixin:
                     TaskControl(self.root_dir).ensure_allowed_start(
                         "workbuddy_loop", os.environ, isolatable=pauses)
                 held = {identity for identities in pauses.values() for identity in identities}
+                held.update(bridge._held_identities(batches))
                 held_counts = {number: sum(owner == number for owner, _ in held)
                                for number in sorted({owner for owner, _ in held} & scope)}
                 if held_counts != reported_holds:
@@ -224,8 +236,32 @@ class ApprovalFlowMixin:
                     for number, count in held_counts.items():
                         print(f"[workbuddy] {number}：隔离旧投递 {count} 条；跳过整单一键匹配及旧批次导入。", flush=True)
                     reported_holds = held_counts
-                bridge.restore_authorized_pause(scope, isolated=set(pauses))
+                if not target_erp_ids:
+                    bridge.restore_authorized_pause(scope, isolated=set(pauses))
                 def records():
+                    if target_erp_ids:
+                        from workbuddy_bridge import EMPTY_PROPERTIES, text
+                        from workbuddy_consistency import reagent_group_key
+
+                        number = numbers[0]
+                        fresh = [{**row, "试剂清单号": number} for row in client.fetch_reagent_detail(number)]
+                        selected = [row for row in fresh
+                                    if record_identity(row)["_erp_record_id"] in target_erp_ids]
+                        if len(selected) != len(target_erp_ids) or {
+                            record_identity(row)["_erp_record_id"] for row in selected
+                        } != target_erp_ids:
+                            raise ValueError("ERP 返回的目标明细不完整或含重复 ID，已停止。")
+                        categories_by_group = {}
+                        for row in fresh:
+                            category = text(row.get("物化特性"))
+                            if category not in EMPTY_PROPERTIES:
+                                categories_by_group.setdefault(reagent_group_key(row), set()).add(category)
+                        for row in selected:
+                            peer_categories = categories_by_group.get(reagent_group_key(row), set())
+                            if len(peer_categories) == 1:
+                                row["_workbuddy_existing_peer_category"] = next(iter(peer_categories))
+                            yield row
+                        return
                     if controlled:
                         fresh = [{**row, "试剂清单号": number} for number in numbers
                                  for row in client.fetch_reagent_detail(number)]
@@ -269,7 +305,13 @@ class ApprovalFlowMixin:
                 active_state = state
                 if state is None:
                     bridge.report_pending_reviews(scope)
-                    if (not controlled and not dry_run and not canary and self.auto_pass_enabled()
+                    isolated = [s for s in batches if s["status"] == ISOLATED_RESPONSE_FAILURE
+                                and batch_in_scope(s, scope) and (not target_erp_ids or any(
+                                    i["input"]["_erp_record_id"] in target_erp_ids for i in s["items"]))]
+                    if isolated:
+                        print("[workbuddy] 模型回复失败已隔离：" + "、".join(
+                            f"{s['batch_id']}（{len(s['items'])} 条）" for s in isolated), flush=True)
+                    if (not controlled and not target_erp_ids and not dry_run and not canary and self.auto_pass_enabled()
                             and self._truthy(os.getenv("WORKBUDDY_AUTO_PASS", "false"))):
                         if configured_mode == "headless" and not workbuddy_headless_auto_pass_allowed(bridge.config):
                             print("[workbuddy auto_pass] 无头模式默认关闭整单自动通过；需显式开启 workbuddy.headless.auto_pass_enabled。", flush=True)
@@ -282,6 +324,8 @@ class ApprovalFlowMixin:
                     return
                 if not batch_in_scope(state, scope, reject_partial=True):
                     raise RuntimeError("未完成批次不属于本次清单范围，已停止，未投递或写入。")
+                if target_erp_ids and any(i["input"]["_erp_record_id"] not in target_erp_ids for i in state["items"]):
+                    raise ValueError("批次包含授权范围外的明细，已停止，未投递或写入。")
                 if isolate_pauses and self.approval_write_mode() == "multi_page" and state.get("generate_library"):
                     raise RuntimeError("本次仅保存分类，不接管已固定为生成试剂库的旧批次。")
                 bridge.require_no_operator_hold(state)
@@ -302,12 +346,14 @@ class ApprovalFlowMixin:
                     bridge.replace_failed_dispatch(state, client, compact=compact_rules)
                     previous_session = None
                     continue
-                if not dry_run and bridge.reconcile_unsent_batch(state, client):
+                dispatch_details: dict[str, list[dict[str, Any]]] = {}
+                if not dry_run and bridge.reconcile_unsent_batch(state, client, details=dispatch_details):
                     continue
                 path = bridge.batch_path(state)
                 sent_here = False
                 rules_format = "xlsx"
                 session_batches = 1
+                import_audit = None
                 print("[workbuddy scope] " + ", ".join(dict.fromkeys(i["input"]["试剂清单号"] for i in state["items"])), flush=True)
                 print(f"[workbuddy progress] 批次 {state['batch_id']}：准备处理", flush=True)
                 batch_mode = str(state.get("dispatch_mode") or configured_mode)
@@ -321,7 +367,7 @@ class ApprovalFlowMixin:
                         elif recover_frozen_headless_result(bridge, state):
                             confirmation = "从已冻结判定 JSON 恢复发布 Excel"
                         else:
-                            problems = bridge.check_before_dispatch(state, client)
+                            problems = bridge.check_before_dispatch(state, client, details=dispatch_details)
                             if problems:
                                 raise RuntimeError("发送前 ERP 核对失败，未投递：" + "；".join(problems))
                             print(f"[workbuddy] 批次 {state['batch_id']}：发送前 ERP 核对通过，共 {len(state['items'])} 条仍待判定。", flush=True)
@@ -339,33 +385,40 @@ class ApprovalFlowMixin:
                                 or bridge.config.get("result_timeout_seconds")
                                 or 900
                             )
-                            headless_meta = headless.execute_batch(bridge, state, instructions_text=instructions_text, timeout_seconds=timeout)
-                            print(
-                                f"[workbuddy] 批次 {state['batch_id']}：无头 CLI 完成"
-                                f"（turns={headless_meta.get('num_turns')}, ms={headless_meta.get('duration_ms')}, "
-                                f"reads={headless_meta.get('read_completed_count', 0)}, "
-                                f"denials={headless_meta.get('permission_denials_count', 0)}）。",
-                                flush=True,
-                            )
+                            if local_aqueous_only:
+                                from workbuddy_decision import publish_local_aqueous_result
+                                publish_local_aqueous_result(bridge, state)
+                                confirmation = "本地证据规则判定完成"
+                            else:
+                                try:
+                                    headless_meta = headless.execute_batch(
+                                        bridge, state, instructions_text=instructions_text, timeout_seconds=timeout)
+                                except BatchResponseError as error:
+                                    bridge.isolate_response_failure(state, code=error.code, reason=str(error))
+                                    print(f"[workbuddy] 批次 {state['batch_id']} 已隔离，"
+                                          f"{len(state['items'])} 条未写入 ERP。原因：{error}", flush=True)
+                                    if canary or dry_run:
+                                        raise
+                                    active_state = None
+                                    continue
+                                print(
+                                    f"[workbuddy] 批次 {state['batch_id']}：无头 CLI 完成"
+                                    f"（turns={headless_meta.get('num_turns')}, ms={headless_meta.get('duration_ms')}, "
+                                    f"reads={headless_meta.get('read_completed_count', 0)}, "
+                                    f"denials={headless_meta.get('permission_denials_count', 0)}）。",
+                                    flush=True,
+                                )
                         state["dispatch_state"] = "submitted"
                         state["submitted_at"] = time.time()
                         bridge.save(state)
-                        validation_started = time.monotonic()
-                        bridge.load_results(state)
-                        audit_event = {
-                            "event": "workbuddy_result_accepted",
-                            "batch_id": state["batch_id"],
+                        import_audit = {
                             "dispatch_mode": "headless",
                             "confirmation": confirmation,
-                            "result_sha256": state["result_sha256"],
-                            "validation_seconds": round(time.monotonic() - validation_started, 3),
                         }
                         if headless_meta:
                             for key in ("subtype", "duration_ms", "num_turns", "permission_denials_count", "read_completed_count", "rules_sha_observed"):
                                 if key in headless_meta:
-                                    audit_event[key] = headless_meta[key]
-                        bridge.audit.info(json.dumps(audit_event, ensure_ascii=False))
-                        print(f"[workbuddy] 批次 {state['batch_id']}：{confirmation}；开始同步 ERP。", flush=True)
+                                    import_audit[key] = headless_meta[key]
                     else:
                         print(f"[workbuddy] 批次 {state['batch_id']}：沿用已校验结果，继续同步 ERP。", flush=True)
                 elif state.get("dispatch_state") == "sending":
@@ -382,7 +435,7 @@ class ApprovalFlowMixin:
                     print(f"[workbuddy] 批次 {state['batch_id']}：已重新确认原投递，仅恢复等待，未重发。", flush=True)
                 if batch_mode != "headless" and not (path / "result.xlsx").exists():
                     if not state.get("dispatch_state"):
-                        problems = bridge.check_before_dispatch(state, client)
+                        problems = bridge.check_before_dispatch(state, client, details=dispatch_details)
                         if problems:
                             raise RuntimeError("发送前 ERP 核对失败，未投递：" + "；".join(problems))
                         print(f"[workbuddy] 批次 {state['batch_id']}：发送前 ERP 核对通过，共 {len(state['items'])} 条仍待判定。", flush=True)
@@ -494,7 +547,8 @@ class ApprovalFlowMixin:
                 else:
                     print(f"[workbuddy] 批次 {state['batch_id']}：沿用已校验结果，继续同步 ERP。", flush=True)
                 print(f"[workbuddy progress] 批次 {state['batch_id']}：校验结果并同步 ERP", flush=True)
-                bridge.process(state, client, memory, dry_run=dry_run, generate_library=self.approval_write_mode() == "generate_library")
+                bridge.process(state, client, memory, dry_run=dry_run,
+                               generate_library=self.approval_write_mode() == "generate_library", import_audit=import_audit)
                 previous_session = (
                     (state["batch_id"], state["rules_sha256"], rules_format, session_batches)
                     if not json_batch and reuse_chat and sent_here and state.get("result_sha256")

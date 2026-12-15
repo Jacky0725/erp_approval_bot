@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import hashlib
 from dataclasses import dataclass, field
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -82,21 +83,18 @@ class RuleEngine:
         return cls.from_excel(rules_path)
 
     @classmethod
-    def from_structured_excel(cls, rules_path: str | Path) -> "RuleEngine":
-        categories = pd.read_excel(rules_path, sheet_name="categories", engine="openpyxl").fillna("")
-        rules_raw = pd.read_excel(rules_path, sheet_name="rules", engine="openpyxl").fillna("")
-        try:
-            examples_raw = pd.read_excel(rules_path, sheet_name="examples", engine="openpyxl").fillna("")
-        except ValueError:
-            examples_raw = pd.DataFrame()
-        try:
-            thresholds_raw = pd.read_excel(rules_path, sheet_name="thresholds", engine="openpyxl").fillna("")
-        except ValueError:
-            thresholds_raw = pd.DataFrame()
-        try:
-            aliases_raw = pd.read_excel(rules_path, sheet_name="aliases", engine="openpyxl").fillna("")
-        except ValueError:
-            aliases_raw = pd.DataFrame()
+    def from_structured_excel(cls, rules_path: str | Path | bytes) -> "RuleEngine":
+        payload = rules_path if isinstance(rules_path, bytes) else Path(rules_path).read_bytes()
+        with pd.ExcelFile(BytesIO(payload), engine="openpyxl") as workbook:
+            categories = workbook.parse("categories").fillna("")
+            rules_raw = workbook.parse("rules").fillna("")
+            optional = {}
+            for sheet in ("examples", "thresholds", "aliases"):
+                try:
+                    optional[sheet] = workbook.parse(sheet).fillna("")
+                except ValueError:
+                    optional[sheet] = pd.DataFrame()
+        examples_raw, thresholds_raw, aliases_raw = (optional[sheet] for sheet in ("examples", "thresholds", "aliases"))
 
         categories = cls._enabled_rows(categories)
         rules_raw = cls._enabled_rows(rules_raw)
@@ -194,11 +192,7 @@ class RuleEngine:
         for rule in rule_entries:
             if rule.category not in priority:
                 priority.append(rule.category)
-        rule_version = ""
-        try:
-            rule_version = f"sha256:{hashlib.sha256(Path(rules_path).read_bytes()).hexdigest()[:16]}"
-        except OSError:
-            pass
+        rule_version = f"sha256:{hashlib.sha256(payload).hexdigest()[:16]}"
         return cls(
             rules=rule_entries,
             priority=priority,
@@ -1219,7 +1213,7 @@ class RuleEngine:
         for index, keyword in enumerate(keywords):
             mode = modes[index] if index < len(modes) else "exact"
             normalized = RuleEngine._normalize_text(keyword)
-            if not normalized or RuleEngine._keyword_is_negated(normalized, joined_names):
+            if not normalized:
                 continue
             if flammable:
                 matched = RuleEngine._is_flammable_example_name(keyword, name_values)
@@ -1232,7 +1226,7 @@ class RuleEngine:
                     matched = False
             else:
                 matched = any(normalized == value for value in normalized_names)
-            if matched and keyword not in hits:
+            if matched and keyword not in hits and not RuleEngine._keyword_is_negated(normalized, joined_names):
                 hits.append(keyword)
         return hits
 

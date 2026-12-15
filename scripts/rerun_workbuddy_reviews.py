@@ -28,18 +28,30 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--batch-id", required=True)
     parser.add_argument("--expected-count", type=int, required=True)
+    parser.add_argument("--record-id", action="append", help="Restrict the rerun to this stable ERP detail ID; repeat for multiple records")
+    parser.add_argument("--local-aqueous-only", action="store_true", help="Use only complete frozen aqueous-rule decisions; never invoke the model")
+    parser.add_argument("--resume-request-id", help="Resume an existing controlled request for the exact records selected")
     parser.add_argument("--timeout-seconds", type=int, default=1800)
     parser.add_argument("--apply", action="store_true", help="Authorize only the selected records through the existing ERP write path")
     args = parser.parse_args()
+    if (args.local_aqueous_only or args.resume_request_id) and not args.record_id:
+        parser.error("Local-only judgment or request resumption requires explicit --record-id values")
     load_dotenv(ROOT / ".env")
     settings = yaml.safe_load((ROOT / "config/settings.yaml").read_text(encoding="utf-8"))
     bridge = WorkBuddyBridge(ROOT, settings)
     parent = next((batch for batch in bridge.batches() if batch["batch_id"] == args.batch_id), None)
     if not parent:
         raise ValueError("指定原批次不存在。")
-    targets = [item for item in parent["items"] if review_can_be_rejudged(parent, item)]
+    targets = [item for item in parent["items"] if review_can_be_rejudged(parent, item, explicitly_requested=bool(args.record_id))
+               and (not args.record_id or item["input"]["_erp_record_id"] in args.record_id)]
     if len(targets) != args.expected_count or args.expected_count <= 0:
         raise ValueError(f"安全复核条数 {len(targets)} 与指定 {args.expected_count} 不同，未执行。")
+    if args.record_id and set(args.record_id) != {item["input"]["_erp_record_id"] for item in targets}:
+        raise ValueError("符合重跑条件的 ERP 明细 ID 与指定范围不同，未执行。")
+    target_keys = {item["key"] for item in targets}
+    request = bridge.controlled_review_request(args.resume_request_id) if args.resume_request_id else None
+    if request and (request["batch_id"] != args.batch_id or set(request["record_keys"]) != target_keys):
+        raise ValueError("已有受控请求与本次清单及明细范围不同，未恢复。")
     preview = {"parent_batch": args.batch_id, "count": len(targets), "apply": args.apply,
                "lists": sorted({item["input"]["试剂清单号"] for item in targets}),
                "record_ids": [item["input"]["_erp_record_id"] for item in targets]}
@@ -66,9 +78,11 @@ def main() -> None:
     parent_digest = hashlib.sha256((bridge.batch_path(parent) / "state.json").read_bytes()).hexdigest()
     options = {"TARGET_LIST_NUMBERS": ",".join(preview["lists"]), "PROCESS_ALL_TODOS": "false", "WORKBUDDY_AUTO_PASS": "false"}
     control.ensure_allowed_start("workbuddy_loop", options)
-    request = bridge.request_review_rejudgment(args.batch_id, [item["key"] for item in targets], "用户授权：仅本批44条未写入记录补全依据后重判" if len(targets) == 44 else "用户授权：选定复核项证据补全后重判")
+    if not request:
+        request = bridge.request_review_rejudgment(args.batch_id, sorted(target_keys), "用户授权：选定复核项证据补全后重判")
     options.update(WORKBUDDY_REJUDGMENT_REQUEST_ID=request["request_id"], TARGET_LIST_NUMBER="",
-                   WORKBUDDY_BATCH_SIZE="50", WORKBUDDY_RESULT_TIMEOUT_SECONDS=str(args.timeout_seconds))
+                   WORKBUDDY_BATCH_SIZE="50", WORKBUDDY_RESULT_TIMEOUT_SECONDS=str(args.timeout_seconds),
+                   WORKBUDDY_LOCAL_AQUEOUS_ONLY="true" if args.local_aqueous_only else "false")
     task_id = uuid4().hex
     run_settings = deepcopy(settings)
     run_settings["workbuddy"]["batch_size"] = 50

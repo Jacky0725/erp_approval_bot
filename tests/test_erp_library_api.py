@@ -31,6 +31,49 @@ def library_setup(monkeypatch, result=True, error=None):
 IDENTITY={'试剂清单号':'SJ001','试剂名称':'sample','CAS号':'','序号':'1'}
 
 
+def test_workbuddy_checks_relevant_spec_again_before_rpc_write(monkeypatch):
+    client = client_at(monkeypatch)
+    client.include_workbuddy_formulation = True
+    client.endpoints["save_property"] = "/rpc"
+    fields_read = []
+
+    def read(model, domain, fields, *, limit):
+        if model == "reagent.list":
+            return [{"id": 2, "name": "SJ001", "state": "wait", "reagent_list_line_ids": [1]}]
+        fields_read.extend(fields)
+        return [{"id": 1, "name": "sample", "spec": 70, "spec_unit_id": [1, "%"]}]
+
+    monkeypatch.setattr(client, "_rpc_search_read", read)
+    [record] = client.fetch_reagent_detail("SJ001")
+    assert {"desc", "spec", "spec_unit_id"}.issubset(fields_read)
+    from workbuddy_bridge import record_identity
+
+    snapshot = record_identity(record)
+    monkeypatch.setattr(client, "_odoo_property_id", lambda category: 25)
+    monkeypatch.setattr(client, "_read_odoo_line_record", lambda _: {**record, "spec": 75})
+    monkeypatch.setattr(client, "_rpc_call", lambda *args, **kwargs: pytest.fail("浓度已变化不能写入"))
+    outcome = client.save_physicochemical_property_by_id("1", "普通类", snapshot, record)
+    assert not outcome.saved and "formulation changed" in outcome.detail
+
+    calls = []
+    monkeypatch.setattr(client, "_read_odoo_line_record", lambda _: record)
+
+    def write(model, method, args, kwargs):
+        calls.append((model, method))
+        return True
+
+    def read_back(record_id):
+        assert record_id == "1" and calls == [("reagent.list", "write")]
+        calls.append(("reagent.list.line", "readback"))
+        return {"phchproperty_id": [25, "普通类"]}
+
+    monkeypatch.setattr(client, "_rpc_call", write)
+    monkeypatch.setattr(client, "_read_odoo_line_property", read_back)
+    outcome = client.save_physicochemical_property_by_id("1", "普通类", snapshot, record)
+    assert outcome.saved and outcome.verified
+    assert calls[-1] == ("reagent.list.line", "readback")
+
+
 def test_library_creation_requires_new_record_with_same_category(monkeypatch):
     client,calls=library_setup(monkeypatch)
     result=client.generate_reagent_library_by_id('1',IDENTITY,'普通类')

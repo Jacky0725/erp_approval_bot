@@ -73,6 +73,7 @@ import config_transfer
 from web_security import SECURITY_HEADERS, WebSecurity, normalize_run_confirmation_options
 from reagent_page import normalize_todo_list_number
 from workbuddy_discovery import WorkBuddyConfigError, client_path, discover_clients
+from task_state_cleanup import clearance_issue, clearance_revision, clear_task_state
 from web_maintenance import operational_controls, quick_storage_benchmark
 from storage_maintenance import retention_preview
 
@@ -1028,18 +1029,23 @@ def api_stopped_tasks() -> JSONResponse:
     tasks = TaskControl(ROOT_DIR).stopped(limit=None)
     bridge = WorkBuddyBridge(ROOT_DIR, load_settings())
     items = []
+    idle = not manager.status(light=True).get("running") and not manager._unsettled_workbuddy_startup()
     for task in tasks:
         item = {key: task[key] for key in ("task_id", "action", "phase", "details", "state")}
         failed_dispatch = task["state"] == "failed"
         if failed_dispatch and not bridge.failed_dispatch_requires_review(task):
             continue
+        issue = clearance_issue(ROOT_DIR, task, bridge)
+        item["can_clear"] = idle and not issue
+        item["clear_issue"] = issue if issue else ("请等待当前任务结束。" if not idle else "")
+        item["can_resume"] = TaskControl.can_resume(task["action"], task["state"], task["details"])
         try:
             batch = bridge.review_batch(task)
             can_discard = bool(batch and bridge.can_discard_review(task, batch))
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             batch, can_discard = None, False
         if failed_dispatch and not can_discard:
-            item["review_issue"] = "无法确认旧批次状态，或已存在结果、写入痕迹；请查看运行日志，不可直接恢复或作废。"
+            item["review_issue"] = "旧批次可能已有结果或写入记录，不能直接恢复或作废；可在进程结束后仅清除本地任务状态。"
         if batch:
             item["can_discard"] = can_discard
             item["lists"] = sorted({entry["input"]["试剂清单号"] for entry in batch["items"]})
@@ -1047,6 +1053,49 @@ def api_stopped_tasks() -> JSONResponse:
         if len(items) >= 50:
             break
     return JSONResponse({"tasks": items})
+
+
+def _task_clear_payload(payload: object) -> dict:
+    if not isinstance(payload, dict) or payload.get("verified") is not True:
+        raise HTTPException(status_code=400, detail="请先确认仅清除本地任务状态，保留 ERP 结果和批次审计。")
+    task_id = payload.get("task_id")
+    if not isinstance(task_id, str) or not task_id:
+        raise HTTPException(status_code=400, detail="缺少任务 ID。")
+    return {"task_id": task_id, "verified": True}
+
+
+def _require_idle_for_task_clear() -> None:
+    if manager.status(light=True).get("running") or manager._unsettled_workbuddy_startup():
+        raise HTTPException(status_code=409, detail="请等待当前任务结束后再清除旧任务状态。")
+
+
+@app.post("/api/tasks/clear/prepare")
+async def api_task_clear_prepare(request: Request) -> JSONResponse:
+    payload = _task_clear_payload(await request.json())
+    with manager._lock:
+        _require_idle_for_task_clear()
+        from workbuddy_bridge import WorkBuddyBridge
+        task = TaskControl(ROOT_DIR).get(payload["task_id"])
+        issue = clearance_issue(ROOT_DIR, task, WorkBuddyBridge(ROOT_DIR, load_settings()))
+        if issue:
+            raise HTTPException(status_code=409, detail=issue)
+        payload["revision"] = clearance_revision(task)
+        return JSONResponse({**security.issue_ticket("clear_task_state", payload), "revision": payload["revision"]})
+
+
+@app.post("/api/tasks/clear")
+async def api_task_clear(request: Request) -> JSONResponse:
+    raw = await request.json()
+    payload = _task_clear_payload(raw)
+    payload["revision"] = str(raw.get("revision") or "")
+    security.consume_ticket(str(raw.get("ticket") or ""), "clear_task_state", payload)
+    with manager._lock:
+        _require_idle_for_task_clear()
+        try:
+            result = clear_task_state(ROOT_DIR, load_settings(), payload["task_id"], payload["revision"], {"source": "web"})
+        except (ValueError, RuntimeError) as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+    return JSONResponse(result)
 
 
 @app.post("/api/resume/prepare")

@@ -55,6 +55,23 @@ class Client:
         return SimpleNamespace(saved=True, verified=True, detail="saved and verified")
 
 
+@pytest.mark.parametrize("mode,allow_write", [("headless", True), ("desktop", False)])
+def test_query_verification_switch_only_applies_to_new_headless_batches(bridge, mode, allow_write):
+    bridge.config["headless"] = {"require_query_verification": False}
+    source = records(1)
+    state = bridge.prepare(source)
+    assert state["require_query_verification"] is False
+    state["dispatch_mode"] = mode
+    rows = results(bridge, state)
+    rows[0]["判断依据"] = "身份核验：" + json.dumps({"status": "input_only", "reason": "仅依据模型知识",
+        "searched": False, "source_url": "", "verification_basis": "model_knowledge"}, ensure_ascii=False)
+    pd.DataFrame(rows, columns=RESULT_COLUMNS).to_excel(bridge.batch_path(state) / "result.xlsx", index=False)
+    client = Client(source)
+    bridge.process(state, client, ReagentMemory(bridge.root_dir), dry_run=False)
+    assert client.writes == (["1"] if allow_write else [])
+    assert state["items"][0]["status"] == ("saved" if allow_write else "review")
+
+
 def test_prepare_limit_resume_and_duplicate_names(bridge):
     source = records(25)
     source[1]["试剂名称"] = source[0]["试剂名称"]
@@ -710,6 +727,28 @@ def test_sent_batch_is_never_superseded(bridge,dispatch):
     client=Client(source);client.records[0]['物化特性']='普通类'
     assert bridge.reconcile_unsent_batch(state,client) is False
     assert state['status']=='waiting_result'
+
+
+def test_unsent_reconciliation_and_dispatch_share_one_erp_read(bridge):
+    source = records(2)
+    state = bridge.prepare(source)
+    calls = []
+
+    def fetch(number):
+        calls.append(number)
+        return source
+
+    client = SimpleNamespace(fetch_reagent_detail=fetch)
+    details = {}
+    assert not bridge.reconcile_unsent_batch(state, client, details=details)
+    assert bridge.check_before_dispatch(state, client, details=details) == []
+    assert calls == ["SJ001"]
+
+    state["dispatch_state"] = "sending"
+    retry_details = {}
+    assert not bridge.reconcile_unsent_batch(state, client, details=retry_details)
+    assert bridge.check_before_dispatch(state, client, details=retry_details) == []
+    assert calls == ["SJ001", "SJ001"]
 
 
 def test_checkpoint_sharing_violation_retries_only_local_replace(bridge,monkeypatch):

@@ -207,13 +207,13 @@ class TaskControl:
         with self.connect() as db:
             self.schema(db)
             rows = db.execute(
-                f"SELECT id, action, state, phase, details FROM task_control WHERE state IN ('stopped','needs_review') "
+                f"SELECT id, action, state, phase, details FROM task_control WHERE state IN ('stopped','needs_review','stop_requested') "
                 f"OR (state='failed' AND action='workbuddy_loop' AND phase IN ({placeholders})) "
                 "ORDER BY created DESC",
                 WORKBUDDY_DISPATCH_CHECKPOINT_PHASES,
             ).fetchall()
         ids = [task_id for task_id, action, state, phase, details in rows
-               if self.can_resume(action, state, json.loads(details))
+               if state in {'stopped', 'needs_review', 'stop_requested'}
                or (state == "failed" and action == "workbuddy_loop" and phase in WORKBUDDY_DISPATCH_CHECKPOINT_PHASES)]
         return [self.get(task_id) for task_id in ids[:limit]]
 
@@ -243,6 +243,49 @@ class TaskControl:
             db.executemany("UPDATE task_control SET state='closed', phase=? WHERE id=? AND action='workbuddy_loop' "
                            "AND state='resuming' AND json_extract(details, '$.batch_id')=?",
                            [("旧批次已作废", ancestor, batch_id) for ancestor in ancestors])
+
+    def clear_review_state(self, task: dict[str, Any], actor: dict[str, str]) -> list[str]:
+        """Close local recovery state only; retain batch files and business results."""
+        if task.get("action") not in STOPPABLE_ACTIONS or task.get("state") not in {
+            "stopped", "needs_review", "failed", "stop_requested",
+        }:
+            raise ValueError("只能清除已停止、失败或待核对任务的状态。")
+        with self.connect() as db:
+            self.schema(db)
+            db.execute("BEGIN IMMEDIATE")
+            current = db.execute("SELECT state,phase,details FROM task_control WHERE id=?",
+                                 (task["task_id"],)).fetchone()
+            if not current or (current[0], current[1], json.loads(current[2])) != (
+                task["state"], task["phase"], task["details"],
+            ):
+                raise ValueError("任务状态已变化，请刷新后重新确认。")
+            if db.execute("SELECT 1 FROM task_control WHERE state IN ('running','stop_requested') AND id!=? LIMIT 1",
+                          (task["task_id"],)).fetchone():
+                raise ValueError("仍有运行中或正在停止的任务，不能清除状态。")
+            closed = [task["task_id"]]
+            for task_id in task["details"].get("resume_ancestors") or []:
+                row = db.execute("SELECT action,state,details FROM task_control WHERE id=?", (task_id,)).fetchone()
+                if (row and row[0] == "workbuddy_loop" and row[1] == "resuming"
+                        and task["details"].get("batch_id")
+                        and json.loads(row[2]).get("batch_id") == task["details"]["batch_id"]):
+                    closed.append(task_id)
+            for task_id in closed:
+                state, phase, raw = db.execute("SELECT state,phase,details FROM task_control WHERE id=?", (task_id,)).fetchone()
+                details = json.loads(raw)
+                details["state_clearance"] = {
+                    "at": time.time(), "actor": actor, "previous_state": state, "previous_phase": phase,
+                    "reason": "manual_close_local_recovery_only", "root_task_id": task["task_id"],
+                }
+                db.execute("UPDATE task_control SET state='closed',phase=?,details=? WHERE id=?",
+                           ("本地任务状态已人工清除", json.dumps(details, ensure_ascii=False), task_id))
+        return closed
+
+    def cleared_batch_ids(self) -> set[str]:
+        with self.connect() as db:
+            self.schema(db)
+            rows = db.execute("SELECT details FROM task_control WHERE state='closed' "
+                              "AND json_extract(details, '$.state_clearance.reason')='manual_close_local_recovery_only'").fetchall()
+        return {details["batch_id"] for (raw,) in rows if (details := json.loads(raw)).get("batch_id")}
 
     def request(self, task_id: str, actor: dict[str, str]) -> bool:
         with self.connect() as db:

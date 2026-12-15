@@ -15,9 +15,9 @@ def reagent_group_key(record: dict[str, Any]) -> tuple[str, ...] | None:
     number, name = value("试剂清单号", "清单号"), value("试剂名称", "name")
     if not number or not name:
         return None
-    # Packaging is excluded by the existing classification input contract.
-    # Concentration/formulation remain in name/type/desc.
-    return number, name, value("CAS号", "cas_code"), value("type"), value("desc")
+    from workbuddy_aqueous import formulation_spec
+
+    return number, name, value("CAS号", "cas_code"), value("type"), value("desc"), formulation_spec(record)
 
 
 def conflicting_groups(records: list[tuple[dict[str, Any], str]]) -> set[tuple[str, ...]]:

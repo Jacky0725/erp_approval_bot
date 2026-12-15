@@ -1065,18 +1065,25 @@ class StructuredRulesTest(unittest.TestCase):
         self.assertTrue(result["need_manual_review"])
         self.assertEqual(result["final_category"], "")
 
-    def test_uploaded_irritancy_uses_only_oral_ld50_50_through_200(self) -> None:
+    def test_uploaded_irritancy_uses_oral_50_through_300_or_dermal_200_through_500(self) -> None:
         boundary = self.engine.classify({"reagent_name": "测试物", "toxicity": "oral LD50 50 mg/kg"})
         self.assertEqual(boundary["final_category"], "高毒类")
         self.assertIn("T-TOX-002", boundary["matched_rule_ids"])
-        for toxicity in ("oral LD50 50.1 mg/kg", "oral LD50 200 mg/kg"):
+        for toxicity, threshold_id in (
+            ("oral LD50 50.1 mg/kg", "T-IRR-ORAL-001"),
+            ("oral LD50 300 mg/kg", "T-IRR-ORAL-001"),
+            ("dermal LD50 200.1 mg/kg", "T-IRR-DERM-001"),
+            ("dermal LD50 500 mg/kg", "T-IRR-DERM-001"),
+        ):
             with self.subTest(toxicity=toxicity):
                 result = self.engine.classify({"reagent_name": "测试物", "toxicity": toxicity})
                 self.assertEqual(result["final_category"], "刺激性")
+                self.assertIn(threshold_id, result["matched_rule_ids"])
                 self.assertFalse(result["need_manual_review"])
 
         for toxicity in (
-            "oral LD50 201 mg/kg", "dermal LD50 500 mg/kg",
+            "oral LD50 300.1 mg/kg", "dermal LD50 500.1 mg/kg",
+            "intraperitoneal LD50 300 mg/kg", "subcutaneous LD50 300 mg/kg", "intravenous LD50 300 mg/kg",
             "inhalation LC50 gas 1000 ppm 4 h", "inhalation LC50 vapor 5 mg/L 4 h",
             "inhalation LC50 dust 2 mg/L 4 h",
         ):
@@ -1088,6 +1095,15 @@ class StructuredRulesTest(unittest.TestCase):
 
         dermal_high = self.engine.classify({"reagent_name": "测试物", "toxicity": "dermal LD50 200 mg/kg"})
         self.assertEqual(dermal_high["final_category"], "高毒类")
+
+    def test_nitrochlorobenzene_matches_dermal_irritancy(self) -> None:
+        result = self.engine.classify({
+            "reagent_name": "4-硝基氯苯", "cas": "100-00-5",
+            "evidence": "H301 H311 H331\nLD50 Oral - Rat - 420 mg/kg\n"
+                        "LC50 Inhalation - 4 h - 0.51 mg/L - dust/mist\nLD50 Dermal - 300 mg/kg",
+        })
+        self.assertEqual(result["final_category"], "刺激性")
+        self.assertIn("T-IRR-DERM-001", result["matched_rule_ids"])
 
     def test_formal_acute_harm_code_without_comparable_number_is_not_irritancy(self) -> None:
         without_number = self.engine.classify(

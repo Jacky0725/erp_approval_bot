@@ -82,6 +82,7 @@ class ErpApiClient:
         self.protocol = str(self.api_settings.get("protocol") or "rest").strip().lower()
         self.rpc_settings = self.api_settings.get("rpc") or {}
         self._property_id_cache: dict[str, int] = {}
+        self.include_workbuddy_formulation = False
 
     def configuration_status(self) -> dict[str, Any]:
         missing = []
@@ -906,6 +907,8 @@ class ErpApiClient:
             "name", "cas_code", "type", "phchproperty_id", "phchproperty_name", "sequence", "reagent_list_id",
         ]
         fields = [str(value) for value in configured_fields if not is_ignored_reagent_metadata_key(value)]
+        if self.include_workbuddy_formulation:
+            fields = list(dict.fromkeys([*fields, "desc", "spec", "spec_unit_id"]))
         page_size = max(1, int((self.api_settings.get("pagination") or {}).get("page_size") or 200))
         records: list[dict[str, Any]] = []
         for start in range(0, len(line_ids), page_size):
@@ -967,6 +970,12 @@ class ErpApiClient:
             normalized_fresh = self.normalize_record(fresh_record)
             if not self.identity_matches_record(identity, normalized_fresh):
                 return ApiWriteResult(True, False, False, "ERP API write blocked because fresh line identity changed.", False, record_id)
+            if self.include_workbuddy_formulation:
+                from workbuddy_aqueous import formulation_spec
+
+                if (formulation_spec(identity) != formulation_spec(fresh_record)
+                        or self._text(identity.get("desc")) != self._text(fresh_record.get("desc"))):
+                    return ApiWriteResult(True, False, False, "ERP API write blocked because fresh formulation changed.", False, record_id)
             fresh_parent = fresh_record.get("reagent_list_id")
             if isinstance(fresh_parent, (list, tuple)) and fresh_parent:
                 fresh_parent = fresh_parent[0]
