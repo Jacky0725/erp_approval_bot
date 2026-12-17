@@ -894,7 +894,16 @@ class RuleEngine:
         for pattern in rule.explanation_keywords:
             normalized = RuleEngine._normalize_text(pattern)
             match_type = rule.match_type or "keyword"
-            if match_type in {"exact", "equals"}:
+            if rule.rule_id == "LEGACY-REA-0031" and normalized == "自燃":
+                # SDS property headings and truncated column labels are not assertions.
+                raw = RuleEngine._raw_scoped_text(reagent_info, rule.field_scope)
+                matched = self._spontaneous_ignition_statement(raw)
+            elif rule.rule_id == "LEGACY-FUM-0051" and normalized == "常温常压下易产生烟雾":
+                matched = normalized in scoped_text or bool(re.search(
+                    r"(?<!不)(?<!未)(?<!不会)(?<!未见)(?:在潮湿的?空气中|遇湿气?|遇潮湿空气)(?:会|易|可)?发烟",
+                    scoped_text,
+                ))
+            elif match_type in {"exact", "equals"}:
                 matched = normalized == scoped_text
             elif match_type == "regex":
                 try:
@@ -1017,6 +1026,22 @@ class RuleEngine:
                 elif value is not None:
                     values.append(str(value))
         return " ".join(values)
+
+    @staticmethod
+    def _spontaneous_ignition_statement(raw: str) -> bool:
+        for line in raw.splitlines():
+            for m in re.finditer("自燃", line):
+                before, after = line[:m.start()].rstrip(), line[m.end():].lstrip()
+                if re.search(r"(?:不|未|无|非|不会|不能|未见|没有|不易|不可|不发生|不会发生)$", before):
+                    continue
+                if re.match(r"温度|点|性?\s*[:：]?\s*(?:未确定|无数据|不适用|否|未知|无资料|不适宜|无此危险)", after):
+                    continue
+                if not after.strip(":：") and (after or re.search(
+                        r"(?:闪点|爆炸[上下]限|无数据|未确定|不适用|℃|°C)[^。；;]{0,55}$", before, re.I
+                )) and not re.search(r"(?:会|易|可|发生|能|遇空气|遇水|中|时|下)$", before):
+                    continue
+                return True
+        return False
 
     @staticmethod
     def _keyword_is_negated(keyword: str, text: str) -> bool:

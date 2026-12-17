@@ -68,7 +68,9 @@ IDENTITY_INSTRUCTIONS = (
     "输出未知类；unavailable输出需人工复核。不得把通用知识伪装成已完成的网页查询。"
     "身份已确认但产品关键配方不明时，可增加composition_status=unknown，按组成未知规则判定。"
     "仅搜索候选不是已核验身份，不得把名称检索建议提升为确定身份或候选CAS。"
-    "允许category_consensus例外：须有厂家完整产品目录、完整标签或经核验的物质族目录，"
+    "名称与有效ERP CAS不一致按CAS核实判定。无有效CAS的错字多解或多来源身份冲突，逐一核查合理候选，"
+    "同类采用共同类别，不同类归未知类，不选定CAS。可用candidate_scope={basis:identity_alternatives,complete:true}并提供每项来源。"
+    "其他category_consensus情况须有厂家完整产品目录、完整标签或经核验的物质族目录，"
     "明确限定全部候选，不得以只搜到几个结果为穷尽。身份JSON的status填category_consensus，"
     "searched=true，candidate_scope填{basis:manufacturer_catalog/full_label/verified_family_catalog,"
     "complete:true,source_url:来源URL,evidence_text:能包含原名及全部候选名的原文}；"
@@ -146,6 +148,9 @@ def explicit_unknown_name_rule(record: dict[str, Any]) -> str:
     """Explicit unknown input is a classification rule, not a failed lookup."""
     from reagent_name_rules import direct_unknown_name_reason
 
+    from reagent_identity import ReagentIdentityResolver
+    if ReagentIdentityResolver.is_valid_cas(str(record.get("CAS号") or "").strip()):
+        return ""
     return direct_unknown_name_reason(record.get("试剂名称", ""))
 
 
@@ -157,6 +162,13 @@ def identity_result_issue(record: dict[str, Any], category: str, basis: str,
     from reagent_name_rules import name_identity_hold_reason, unknown_reagent_name_reason
 
     assessment = parse_identity_assessment(basis, require_source=category != "未知类")
+    from reagent_identity import ReagentIdentityResolver
+    erp_cas = str(record.get("CAS号") or "").strip()
+    if assessment and ReagentIdentityResolver.is_valid_cas(erp_cas):
+        if assessment.get("status") == "category_consensus":
+            return "有效ERP CAS优先，不能改用候选共同类别。"
+        if assessment.get("verified_cas") and assessment["verified_cas"] != erp_cas:
+            return "核验CAS与有效ERP CAS不一致，须按ERP CAS重新核实。"
     if assessment and assessment.get("source_ref") == "local_named_pure_rule":
         from workbuddy_aqueous import named_pure_assessment, plan_named_pure
         profile = (named_pure_plan or {}).get("pure")
@@ -239,24 +251,26 @@ def consensus_result_issue(record: dict[str, Any], category: str, assessment: di
     scope = assessment.get("candidate_scope")
     candidates = assessment.get("candidates")
     target = to_erp_property(category, settings)
-    if not assessment.get("searched") or not target or target == "未知类":
+    if not assessment.get("searched") or not target:
         return "共同类别判定未完成可信资料核查或类别无效。"
-    if (not isinstance(scope, dict) or scope.get("basis") not in {
-            "manufacturer_catalog", "full_label", "verified_family_catalog"}
-            or scope.get("complete") is not True or not isinstance(scope.get("evidence_text"), str)
-            or not isinstance(scope.get("source_url"), str)
+    alternatives = isinstance(scope, dict) and scope.get("basis") == "identity_alternatives"
+    if (not isinstance(scope, dict) or scope.get("complete") is not True
             or not isinstance(candidates, list) or not 2 <= len(candidates) <= 5):
         return "缺少能够限定全部候选的来源、原文或完整候选集合。"
-    if not valid_source_url(scope["source_url"]):
+    if not alternatives and (scope.get("basis") not in {"manufacturer_catalog", "full_label", "verified_family_catalog"}
+            or not isinstance(scope.get("evidence_text"), str) or not isinstance(scope.get("source_url"), str)):
+        return "缺少候选范围证据。"
+    if not alternatives and not valid_source_url(scope["source_url"]):
         label = name_key(record.get("desc", ""))
         if (scope.get("basis") != "full_label" or scope.get("source_ref") != "input.desc"
                 or not label or name_key(scope["evidence_text"]) not in label):
             return "候选范围缺少来源URL或与输入完整标签对应的原文。"
-    quote = name_key(scope["evidence_text"])
+    quote = name_key(scope.get("evidence_text", ""))
     original = name_key(record.get("试剂名称", ""))
-    if not original or original not in quote:
+    if not original or (not alternatives and original not in quote):
         return "范围证据未包含ERP原名，不能证明错别字或原名称属于该候选范围。"
     seen = set()
+    categories = set()
     for candidate in candidates:
         if not isinstance(candidate, dict):
             return "候选结构无效。"
@@ -269,16 +283,20 @@ def consensus_result_issue(record: dict[str, Any], category: str, assessment: di
         seen.add(cas)
         name = candidate.get("name")
         ids = candidate.get("rule_ids")
-        if (not isinstance(name, str) or not name_key(name) or name_key(name) not in quote
+        if (not isinstance(name, str) or not name_key(name) or (not alternatives and name_key(name) not in quote)
                 or not valid_source_url(candidate.get("source_url"))
                 or candidate.get("all_rules_checked") is not True
                 or not isinstance(ids, list) or not ids or not rule_ids
                 or any(not isinstance(rule, str) or rule not in rule_ids for rule in ids)):
             return "候选身份来源、范围对应关系或启用规则审计不完整。"
-        if not isinstance(candidate.get("category"), str) or to_erp_property(candidate["category"], settings) != target:
-            return "候选类别不一致或与正式类别不一致。"
-        if isinstance(rule_ids, dict) and any(to_erp_property(rule_ids[rule], settings) != target for rule in ids):
+        mapped = to_erp_property(candidate["category"], settings) if isinstance(candidate.get("category"), str) else ""
+        if not mapped or mapped == "未知类":
+            return "候选类别无效。"
+        categories.add(mapped)
+        if isinstance(rule_ids, dict) and any(to_erp_property(rule_ids[rule], settings) != mapped for rule in ids):
             return "候选引用的规则类别与共同类别不一致。"
+    if target != (next(iter(categories)) if len(categories) == 1 else "未知类"):
+        return "候选类别不一致或与正式类别不一致。"
     if str(record.get("CAS号") or "").strip() in seen:
         return "ERP CAS已对应已核验候选，应优先按该CAS确认身份，而非采用身份歧义例外。"
     return ""

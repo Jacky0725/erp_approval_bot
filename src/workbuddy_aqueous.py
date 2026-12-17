@@ -267,8 +267,11 @@ def plan_named_pure(engine, record: dict, profiles: list[dict]) -> dict | None:
             or not valid_source_url(p.get("source_url")) or not p.get("evidence")
             or explicit_nonwater_solvent(record) or formulation_spec(record) or _formulation_label(record.get("desc"))):
         return None
+    complete = p.get("classification_evidence_complete") is True and any(
+        rule.rule_id == "BUS-NOR-KNOWN-NOMATCH-001" for rule in engine.rules)
     decision = engine.classify({"reagent_name": record["试剂名称"], "standard_name": p["name"],
-                                "cas": p["cas"], "evidence": p["evidence"]})
+                                "cas": p["cas"], "evidence": p["evidence"],
+                                "ordinary_evidence_complete": complete, "allow_default_normal": complete})
     return {"pure": p, "decision": decision}
 
 

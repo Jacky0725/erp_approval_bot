@@ -88,9 +88,23 @@ def test_rule_first_unknown_label_is_not_sent_for_extra_lookup_even_if_model_mis
     bridge, state, rows = setup
     state["rule_first_version"] = "rule-first-20261204-v1"
     for item in state["items"]:
-        item["input"]["试剂名称"] = "标签不清"
+        item["input"].update({"试剂名称": "标签不清", "CAS号": ""})
     result, meta = complete_evidence(bridge, state, rows, [], lambda *args: pytest.fail("local unknown needs no query"))
     assert result == rows and meta["evidence_repair_count"] == 0
+
+
+def test_unclear_label_with_valid_cas_uses_cas_once(setup):
+    bridge, state, rows = setup
+    state["rule_first_version"] = "rule-first-20261204-v1"
+    for item in state["items"]:
+        item["input"]["试剂名称"] = "标签不清"
+    def query(subset, extra):
+        assert extra.count("CAS:64-17-5") == 1
+        return [{**row, "物化特性类别": "易燃类", "判断依据": basis(searched=True, url="https://source.test/ethanol")}
+                for row in rows], {}, [{"tool": "WebSearch", "output": "CAS 64-17-5 https://source.test/ethanol"}]
+    result, _ = complete_evidence(bridge, state, rows, [], query)
+    assert all(row["物化特性类别"] == "易燃类" for row in result)
+    assert state["evidence_repair"]["attempts"] == 1
 
 
 def test_explicit_unknown_names_do_not_trigger_evidence_search(setup):

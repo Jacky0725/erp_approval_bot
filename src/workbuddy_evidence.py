@@ -9,8 +9,7 @@ import re
 from typing import Any, Callable
 
 from task_control import SafeStop, checkpoint
-from workbuddy_identity import parse_identity_assessment
-from reagent_name_rules import direct_unknown_name_reason
+from workbuddy_identity import parse_identity_assessment, explicit_unknown_name_rule
 from workbuddy_sources import split_sources, source_index, bind_identity, resolve_source, canonical_url
 
 
@@ -279,7 +278,7 @@ def complete_evidence(bridge: Any, state: dict[str, Any], judgments: list[dict[s
               for row in judgments}
     needed = {key: code for key, code in needed.items() if code and code != "query_unavailable"}
     local_unknown = {key for key, item in items.items() if state.get("rule_first_version")
-                     and direct_unknown_name_reason(item["input"].get("试剂名称", ""))}
+                     and explicit_unknown_name_rule(item["input"])}
     needed = {key: code for key, code in needed.items() if key not in local_unknown}
     trace_text = json.dumps(trace, ensure_ascii=False).lower()
     for row in judgments:

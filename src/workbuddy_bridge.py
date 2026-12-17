@@ -1214,12 +1214,9 @@ class WorkBuddyBridge:
                 from workbuddy_decision import engine_for
                 name_rule_engine = engine_for(self, state)
             if assessment and assessment.get("status") == "category_consensus" and consensus_rule_ids is None:
-                workbook = load_workbook(self.batch_path(state) / "rules.xlsx", read_only=True, data_only=True)
-                try:
-                    consensus_rule_ids = {str(row[0]): str(row[1]) for row in workbook["rules"].values
-                                          if str(row[-1]).lower() in {"true", "1", "yes"}}
-                finally:
-                    workbook.close()
+                from workbuddy_decision import candidate_rule_categories, engine_for
+                name_rule_engine = name_rule_engine or engine_for(self, state)
+                consensus_rule_ids = candidate_rule_categories(name_rule_engine)
             name_issue = identity_result_issue(item["input"], category, basis, item.get("identity_evidence"),
                                                settings=self.settings, rule_ids=consensus_rule_ids, name_rule_engine=name_rule_engine,
                                                aqueous_plan=item.get("aqueous_plan"),

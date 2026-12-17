@@ -312,6 +312,7 @@ def test_reviewed_aliases_and_named_pure_evidence_through_local_replay(tmp_path)
         "四甲基氢氧化铵(TMAH,水溶液)": "高毒类",
         "甲醛溶液(福尔马林,40%)": "高毒类",
         "三羧乙基膦(TCEP,0.5M水溶液)": "普通类",
+        "三羧乙基膦": "普通类",
         "三(2-氨基乙基)胺(Tris(2-Aminoethyl)Amine,99%+)": "高毒类",
     }
     bridge = WorkBuddyBridge(tmp_path, {"workbuddy": {"rule_first": {"enabled": True},

@@ -10,13 +10,12 @@ from typing import Any
 
 from category_mapper import to_erp_property
 from reagent_identity import ReagentIdentityResolver
-from reagent_name_rules import direct_unknown_name_reason
 from rule_engine import RuleEngine
-from workbuddy_identity import parse_identity_assessment
+from workbuddy_identity import parse_identity_assessment, explicit_unknown_name_rule
 
 VERSION = "rule-first-20261208-v2-sources"
 INSTRUCTIONS = (
-    "【规则引擎优先】输入的本地名称规则命中是预判，不是最终身份确认；不可漏用巯基/硫醇/吡啶等规则。"
+    "【模型主判、规则校验】输入的本地名称规则命中是预判，须先确认身份；不可漏用巯基/硫醇/吡啶等规则。"
     "汇总全部命中按本批类别优先级判定，不能直接以普通类兜底。"
     "在身份JSON补充verified_name、verified_cas（来源实际确认的物质名/CAS，无则空）。"
     "若为名称明确的多组分混合物（如酚氯仿），顶层verified_cas与source_url留空，填写components:[{name,verified_cas,source_id,source_url}]逐组分提供独立来源，并在rule_facts按entity_cas分别附原文；程序将逐组分核验并按优先级汇总。"
@@ -24,7 +23,7 @@ INSTRUCTIONS = (
     "quote应包含闪点及状态、LD50/LC50及途径/单位/介质、H/R代码、反应性等实际事实，不能写推测或规则解释；"
     "优先引用source_records中的source_id；没有编号时保留实际URL。多个不连续位置分条引用，不用省略号或自行拼写链接，不混用其他试剂。"
     "程序将按实体CAS核对各来源，直接提取已核对原文中的危险代码。没有原文不填；不重复查询已有资料。"
-    "本地引擎会根据名称和可追溯原文执行正式规则；规则无结论时模型类别才作为兜底。"
+    "优先给出有证据支持的判定。与本地预判不同时说明身份、原文与适用条件。遵守明确业务规则、阈值和优先级。"
 )
 
 
@@ -139,6 +138,11 @@ def _source_text(url: str, trace: list[dict]) -> str:
 def _compact(value: str) -> str:
     from workbuddy_sources import normalize_text
     return normalize_text(value)
+
+
+def candidate_rule_categories(engine: RuleEngine) -> dict[str, str]:
+    return {r.rule_id: r.category for r in engine.rules if r.rule_id} | {
+        t.threshold_id: t.category for t in engine.thresholds if t.threshold_id}
 
 
 def _rank_category(engine: RuleEngine, value: str, settings: dict) -> int:
@@ -349,7 +353,7 @@ def classify(engine: RuleEngine, item: dict, row: dict, trace: list[dict], setti
                                    named_pure_assessment, purity_only_label)
     index = source_records if source_records is not None else source_index(trace)
     raw_name = item["input"]["试剂名称"]
-    raw_cas = item["input"].get("CAS号", "")
+    raw_cas = str(item["input"].get("CAS号") or "").strip()
     local = item.get("identity_evidence") or {}
     parsed = parse_identity_assessment(row["判断依据"]) or {}
     if parsed.get("status") == "invalid":
@@ -357,6 +361,49 @@ def classify(engine: RuleEngine, item: dict, row: dict, trace: list[dict], setti
         raw = raw_assessment(row["判断依据"])
         if raw.get("status") == "verified" and raw.get("searched") is True and not str(raw.get("source_url") or "").strip():
             parsed = raw
+    if (parsed.get("status") in {"category_consensus", "ambiguous"} and ReagentIdentityResolver.is_valid_cas(raw_cas)
+            and isinstance(parsed.get("candidates"), list)):
+        matches = [c for c in parsed["candidates"] if isinstance(c, dict) and c.get("cas") == raw_cas]
+        if len(matches) == 1 and isinstance(matches[0].get("name"), str) and matches[0]["name"].strip():
+            c = matches[0]
+            from workbuddy_sources import _identity_name_match
+            if any(source_cas(s) == raw_cas and _identity_name_match(s, _compact(c["name"]))
+                   for s in resolve_source(index, {"source_url": c.get("source_url")})):
+                parsed = dict(status="verified", verified_cas=raw_cas, verified_name=c["name"],
+                              searched=True, source_url=c["source_url"], reason="按有效ERP CAS匹配候选来源。")
+                ids = c.get("rule_ids")
+                target = to_erp_property(c["category"], settings) if isinstance(c.get("category"), str) else ""
+                rules = candidate_rule_categories(engine)
+                checked = (target and c.get("all_rules_checked") is True and isinstance(ids, list) and ids
+                           and all(isinstance(r, str) and r in rules and to_erp_property(rules[r], settings) == target for r in ids))
+                row = {**row, "物化特性类别": c["category"] if checked else "需人工复核",
+                       "判断依据": "身份核验：" + json.dumps(parsed, ensure_ascii=False) + "\n按ERP CAS重新执行规则。"}
+    if (parsed.get("status") in {"category_consensus", "ambiguous"} and parsed.get("candidates")
+            and not local and not ReagentIdentityResolver.is_valid_cas(raw_cas)):
+        from workbuddy_identity import consensus_result_issue
+        from workbuddy_sources import _identity_name_match
+        candidates = parsed["candidates"]
+        categories = {to_erp_property(c["category"], settings) for c in candidates
+                      if isinstance(c, dict) and isinstance(c.get("category"), str)} if isinstance(candidates, list) else set()
+        target = next(iter(categories)) if len(categories) == 1 else "未知类"
+        issue = consensus_result_issue(item["input"], target, parsed, settings,
+                                       candidate_rule_categories(engine))
+        if not issue and parsed["candidate_scope"]["basis"] == "identity_alternatives":
+            for c in candidates:
+                if not any(source_cas(s) == c["cas"] and _identity_name_match(s, _compact(c["name"]))
+                           for s in resolve_source(index, {"source_url": c["source_url"]})):
+                    issue = "候选名称和CAS未在对应来源中共同核实。"
+                    break
+        result = deepcopy(row)
+        result["物化特性类别"] = "需人工复核" if issue else target
+        assessment = {**parsed, "status": "category_consensus"}
+        for field in ("verified_cas", "verified_name", "spelling_correction", "source_ref"):
+            assessment.pop(field, None)
+        reason = issue or ("候选类别不同，归未知类。" if target == "未知类" else f"所有已核实候选均为{target}。")
+        result["判断依据"] = "身份核验：" + json.dumps(assessment, ensure_ascii=False) + "\n" + reason
+        return result, {"record_id": item["key"], "model_category": row["物化特性类别"],
+                        "final_category": result["物化特性类别"], "decision_origin": "candidate_categories",
+                        "rule_result": {}, "accepted_facts": [], "rejected_facts": [issue] if issue else []}
     source, source_binding = bind_identity(parsed, item["input"], local, index)
     spelling = None
     if source_binding == "actual_source_receipt" and not local and parsed.get("spelling_correction"):
@@ -391,6 +438,15 @@ def classify(engine: RuleEngine, item: dict, row: dict, trace: list[dict], setti
         binding = "verified_spelling"
     entity_cas = raw_cas if ReagentIdentityResolver.is_valid_cas(raw_cas) else str(source.get("verified_cas") or local.get("cas") or "")
     entity_sources = [s for s in index if entity_cas and source_cas(s) == entity_cas] if identity_ok else []
+    # A single-product primary page can substantiate a fact by exact name.
+    # Never use this exception to establish a CAS, learn a typo or join other pages.
+    named_source = None
+    if (identity_ok and len(primary) == 1 and not primary[0].get("cas_numbers")
+            and not raw_cas and not spelling and not local and entity_sources
+            and ReagentIdentityResolver.is_valid_cas(entity_cas)
+            and _compact(primary[0].get("title") or "") == _compact(raw_name) == _compact(source.get("verified_name") or "")
+            and len(_compact(raw_name)) >= 3):
+        named_source = primary[0]
     accepted, rejected, rejection_details = [], [], []
     facts = source.get("rule_facts") or []
     if not isinstance(facts, list): facts = []
@@ -399,12 +455,18 @@ def classify(engine: RuleEngine, item: dict, row: dict, trace: list[dict], setti
             rejected.append("invalid_fact")
             continue
         requested = resolve_source(index,fact)
-        if (fact.get("entity_cas") and fact["entity_cas"] != entity_cas) or (
-                requested and any(source_cas(s) != entity_cas for s in requested)):
+        if (fact.get("entity_cas") and fact["entity_cas"] != entity_cas) or any(
+                s.get("cas_numbers") and source_cas(s) != entity_cas for s in requested):
             rejected.append("fact_entity_conflict")
             rejection_details.append({"fact":fact,"reason":"fact_entity_conflict"})
             continue
+        if any(not s.get("cas_numbers") and s is not named_source for s in requested):
+            rejected.append("fact_source_cas_missing")
+            rejection_details.append({"fact":fact,"reason":"fact_source_cas_missing"})
+            continue
         candidates = [s for s in requested if s in entity_sources]
+        if named_source is not None and requested == [named_source]:
+            candidates = [named_source]
         if not candidates:
             candidates = entity_sources
         pieces = segments(fact)
@@ -449,7 +511,7 @@ def classify(engine: RuleEngine, item: dict, row: dict, trace: list[dict], setti
         decision = named_decision
     pre = item.get("name_rule_plan") or engine.classify({"reagent_name": raw_name, "ordinary_evidence_complete": False})
     local_only = "BUS-HMT-ELEMENT-FORM-001" in pre.get("matched_rule_ids", [])
-    explicit_unknown = bool(direct_unknown_name_reason(raw_name))
+    explicit_unknown = bool(explicit_unknown_name_rule(item["input"]))
     nonwater = item.get("nonwater_solvent") or explicit_nonwater_solvent(item["input"])
     aqueous_excluded = nonwater or purity_only_label(item["input"])
     aqueous = None if aqueous_excluded else item.get("aqueous_plan")
@@ -513,7 +575,7 @@ def classify(engine: RuleEngine, item: dict, row: dict, trace: list[dict], setti
         result["物化特性类别"] = "需人工复核"
         origin = "rule_engine_review"
         result["判断依据"] += "\n本地规则已有命中但要求复核，不允许模型兜底清除复核标记。" + str(decision.get("reason") or "")
-    if eligible and category and (category != "普通类" or decision.get("matched_rule_ids")):
+    if eligible and category and (category != "普通类" or decision.get("matched_rule_ids") or named_applied):
         def rank(value: str) -> int:
             mapped = to_erp_property(value, settings)
             return next((i for i, c in enumerate(engine.priority) if c == value or
@@ -534,7 +596,8 @@ def classify(engine: RuleEngine, item: dict, row: dict, trace: list[dict], setti
         result["判断依据"] += f"\n程序证据核对：采用{len(accepted)}项，未采用候选{len(rejected)}项。"
         for fact in accepted[:8]:
             result["判断依据"] += f"\n事实[{fact['source_id']}]：{fact['quote'][:140]}；来源：{fact['source_url']}"
-        labels={"fact_not_in_verified_entity_source":"候选引文未能完整定位，未作为原文采用",
+        labels={"fact_source_cas_missing":"来源缺少CAS且未能按完整品名绑定",
+                "fact_not_in_verified_entity_source":"候选引文未能完整定位，未作为原文采用",
                 "fact_entity_conflict":"候选引用物质不一致，未采用", "numeric_formulation_mismatch":"数值适用于其他溶剂/配方，未采用"}
         for code in dict.fromkeys(rejected):
             result["判断依据"] += "\n未采用说明："+labels.get(code,code)

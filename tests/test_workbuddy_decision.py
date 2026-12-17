@@ -163,6 +163,42 @@ def test_real_quote_drives_higher_toxicity_without_changing_priority(prepared):
     assert audit["accepted_facts"] and not audit["rejected_facts"]
 
 
+@pytest.mark.parametrize("title,cas,expected", [
+    (NAME, [], None),
+    ("多种物质", [], "fact_source_cas_missing"),
+    (NAME, ["64-17-5"], "fact_entity_conflict"),
+    (NAME, ["1750-12-5", "64-17-5"], "fact_entity_conflict"),
+])
+def test_primary_fact_name_requires_exact_title_and_no_conflict(prepared, title, cas, expected):
+    from workbuddy_sources import _record
+    bridge, state, engine = prepared
+    row = model_row(state, "高毒类", verified_name=NAME, verified_cas="1750-12-5",
+                    rule_facts=[{"source_url": URL, "quote": "Acute Tox. 1 Inhalation"}])
+    primary = _record(URL, title, "Acute Tox. 1 Inhalation " + " ".join(cas))
+    other = _record("https://second.test/info", "identity", "CAS 1750-12-5")
+    final, audit = classify(engine, state["items"][0], row, [], bridge.settings, source_records=[primary, other])
+    if expected:
+        assert expected in audit["rejected_facts"]
+        assert not audit["accepted_facts"]
+    else:
+        assert audit["accepted_facts"] and audit["decision_origin"] == "rule_engine"
+        assert final["物化特性类别"] == "高毒类"
+
+
+@pytest.mark.parametrize("fragment,category", [
+    ("闪点:> 150℃ (开杯) 爆炸上限:未确定 自燃\nH319", "普通类"),
+    ("自燃温度 400℃", "普通类"), ("自燃点：未知", "普通类"),
+    ("不会自燃", "普通类"), ("空气中会自燃", "强反应性"),
+    ("自燃", "强反应性"), ("闪点 100℃，接触空气时自燃", "强反应性"),
+    ("在潮湿空气中发烟。H226", "发烟类"), ("遇湿气发烟", "发烟类"),
+    ("在潮湿空气中不发烟", "普通类"),
+])
+def test_property_statements(prepared, fragment, category):
+    _, _, engine = prepared
+    decision = engine.classify({"reagent_name": "测试物", "evidence": fragment, "allow_default_normal": True})
+    assert decision["final_category"] == category
+
+
 def test_second_source_requires_same_cas_in_actual_quote(prepared):
     bridge,state,engine=prepared
     quote="CAS 1750-12-5; oral LD50 20 mg/kg"
@@ -205,6 +241,37 @@ def test_valid_cas_does_not_inherit_conflicting_erp_name_rules(prepared):
     final,audit=classify(engine,item,row,[{"tool":"WebFetch","output":URL+" 乙醇 CAS 64-17-5"}],bridge.settings)
     assert audit["identity_binding"] == "verified_cas_name"
     assert final["物化特性类别"] != "异味"
+
+
+@pytest.mark.parametrize("cas,different,missing,expected", [
+    ("", False, False, "普通类"), ("", True, False, "未知类"),
+    ("无", True, False, "未知类"), ("", False, True, "需人工复核"),
+    ("64-17-5", True, False, "易燃液体"), ("67-64-1", True, False, "普通类"),
+])
+def test_identity_alternatives(prepared, cas, different, missing, expected):
+    from workbuddy_sources import _record
+    bridge, state, engine = prepared
+    item = deepcopy(state["items"][0])
+    item["input"].update({"CAS号": cas, "试剂名称": "甲样品"})
+    normal = "BUS-NOR-KNOWN-NOMATCH-001"
+    candidates = [
+        dict(name="样品甲", cas="64-17-5", source_url=URL, all_rules_checked=True,
+             category="易燃液体" if different else "普通类",
+             rule_ids=["T-FLA-001" if different else normal]),
+        dict(name="样品乙", cas="67-64-1", source_url=SPELLING_URL, all_rules_checked=True,
+             category="普通类", rule_ids=[normal]),
+    ]
+    sources = [_record(URL, "样品甲", "64-17-5"), _record(SPELLING_URL, "样品乙", "67-64-1")]
+    row = model_row(state, "需人工复核", status="category_consensus", candidates=candidates,
+                    candidate_scope={"basis": "identity_alternatives", "complete": True})
+    final, audit = classify(engine, item, row, [], bridge.settings, source_records=sources[:1] if missing else sources)
+    assert final["物化特性类别"] == expected, final["判断依据"]
+    assert not audit.get("verified_spelling")
+    if not missing:
+        from workbuddy_decision import candidate_rule_categories
+        from workbuddy_identity import identity_result_issue
+        assert not identity_result_issue(item["input"], expected, final["判断依据"],
+                                         rule_ids=candidate_rule_categories(engine))
 
 
 def test_unknown_identity_fragments_do_not_inherit_mercapto_hazard(prepared):

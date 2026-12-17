@@ -338,7 +338,12 @@ def build_headless_prompt(
             "按完整名称、CAS和标签主动辨别同音、形近、漏字、多字及多处错字（如硫带乙酰铵疑为硫代乙酰胺）。"
             "候选只作提示，不机械替换胺/氨/铵，不改变盐型、水合态、配方或浓度。"
             "仅有错字时在身份JSON增加spelling_correction字段（纠正后的完整名称字符串），reason说明原名及依据。"
-            "按确认后的物质判定，身份有歧义时按需检索，候选类别不同且无法消歧则需人工复核。"
+            "疑似错字时先复用已有独立证据，证据不足须在本轮检索原名、纠正名和CAS，核实后再判定。"
+            "不得仅凭模型知识确认纠错。名称与有效ERP CAS冲突时按CAS核实和判定，忽略冲突名称。"
+            "无有效CAS且错字多解或来源身份不一致，逐项核实合理候选。类别一致采用共同类别，不一致归未知类。"
+            "使用status=category_consensus，searched=true，candidate_scope={basis:identity_alternatives,complete:true}，"
+            "candidates逐项给出name,cas,category,rule_ids,source_url,all_rules_checked=true，引用真实来源，不选定单一CAS。"
+            "只有本条提供已核验本地身份时才能引用local_identity，纯品资料不能冒充该字段。"
             "有真实来源时提供对应verified_name、verified_cas和来源，禁止把猜测当核实结果。",
             "同清单相同试剂的ERP现有类别是复核参考，依据当前规则比较后给出类别。"
             "local_name_rule、local_aqueous_rule 和 local_named_pure_rule 仅由程序生成，模型不得填写这些 source_ref。",
