@@ -35,8 +35,16 @@ def test_acid_suffix_concentration_and_grade_are_not_salts(engine, acid, concent
     assert engine.classify({"reagent_name": f"{acid}钠"})["final_category"] not in {"特殊酸", "常规酸"}
 
 
-def test_dermal_toxicity_reject_wins_over_azide_explosive(engine):
+def test_listed_azide_catalog_rejection_precedes_dermal_and_explosive(engine):
     result = engine.classify({"reagent_name": "叠氮化钠", "toxicity": "Dermal LD50 20 mg/kg"})
+    assert {"不建议接收类", "剧毒品", "易爆类"} <= set(result["matched_categories"])
+    assert result["final_category"] == "不建议接收类"
+    assert "REG-CN-ACUTE-2015-0217" in result["matched_rule_ids"]
+    assert not result["need_manual_review"]
+
+
+def test_dermal_toxicity_reject_wins_over_azide_explosive(engine):
+    result = engine.classify({"reagent_name": "示例叠氮化物", "toxicity": "Dermal LD50 20 mg/kg"})
     assert {"剧毒品", "易爆类"} <= set(result["matched_categories"])
     assert result["final_category"] == "剧毒品"
     assert not result["need_manual_review"]

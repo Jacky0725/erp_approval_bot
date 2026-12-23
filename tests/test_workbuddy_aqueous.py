@@ -23,7 +23,7 @@ def rules_and_profiles():
 @pytest.mark.parametrize("name,desc,cas,expected", [
     ("戊二醛(50%水溶液)", "", "", "高毒类"),
     ("羟胺50%水溶液", "", "", "易爆类"),
-    ("四氧化锇水溶液", "", "", "氧化剂"),
+    ("四氧化锇水溶液", "", "", "不建议接收类"),
     ("4%甲醛水溶液", "", "", "高毒类"),
     ("4%甲醛", "4%甲醛水溶液", "", "高毒类"),
     ("4%甲醛", "", "", "高毒类"),
@@ -59,7 +59,10 @@ def test_aqueous_model_fallback_and_verified_pure_evidence(rules_and_profiles, n
         row["判断依据"] += "\n按 BUS-AQUEOUS-PURE-001 判定为普通类。"
     result, audit = classify(engine, {"key": "row", "input": record, "aqueous_plan": plan}, row, [], {})
     assert result["物化特性类别"] == expected
-    if expected in {"高毒类", "易燃液体", "常规酸", "刺激性", "易爆类", "氧化剂"} or name in {"85%甘油", "邻苯二甲酸氢钾溶液"}:
+    if name == "四氧化锇水溶液":
+        assert {"不建议接收类", "氧化剂"} <= set(plan["decision"]["matched_categories"])
+        assert "REG-CN-ACUTE-2015-2087" in plan["decision"]["matched_rule_ids"]
+    if expected in {"不建议接收类", "高毒类", "易燃液体", "常规酸", "刺激性", "易爆类", "氧化剂"} or name in {"85%甘油", "邻苯二甲酸氢钾溶液"}:
         assert audit["source_binding"] == "local_aqueous_rule"
         assert not identity_result_issue(record, expected, result["判断依据"], name_rule_engine=engine, aqueous_plan=plan)
         assert identity_result_issue(record, expected, result["判断依据"], name_rule_engine=engine)
