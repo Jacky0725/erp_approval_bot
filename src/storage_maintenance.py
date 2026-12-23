@@ -1,8 +1,58 @@
-"""Read-only storage retention inventory. Never deletes files or business data."""
+"""Read-only inventory and a separate, narrowly scoped idle cleanup."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
+import re
+import stat
+
+
+def _linked(path: Path) -> bool:
+    return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+
+
+def cleanup_closed_files(root: Path, *, snapshot_days: int = 30, log_days: int = 90,
+                         now: datetime | None = None, preview: bool = True) -> dict:
+    """Never delete from the broad retention preview or accept user-supplied paths."""
+    if not (1 <= snapshot_days <= 3650 and 1 <= log_days <= 3650):
+        raise ValueError("Invalid retention period")
+    now = now or datetime.now().astimezone()
+    folder = root.resolve() / "data" / "logs"
+    report = dict(at=now.isoformat(timespec="seconds"), count=0, bytes=0, skipped=0, preview=preview)
+    if not folder.is_dir() or _linked(folder.parent) or _linked(folder):
+        return report
+    failed = {m[1] for p in folder.iterdir() if (m := re.match(r"write_fail_(\d+)_", p.name))}
+    for path in folder.iterdir():
+        shot = re.fullmatch(r"write_mode_(?:multi_page|single_page|generate_library)_(\d+)\.(?:png|html)", path.name)
+        archive = re.fullmatch(r"bot\.\d{8}_\d{6}_\d{6}\.\d+\.[0-9a-f]{8}\.log", path.name)
+        if not archive and not (shot and shot[1] not in failed):
+            continue
+        try:
+            before = path.lstat()
+            days = log_days if archive else snapshot_days
+            if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or _linked(path)
+                    or now.timestamp() - before.st_mtime < days * 86400):
+                continue
+            if archive:
+                # Preserve audit, execution and exception records even after rotation.
+                with path.open(encoding="utf-8") as stream:
+                    if any(" INFO " not in line or re.search(
+                            r'event|approval|erp|workbuddy|review|fail|审批|复核|失败|写入', line, re.I)
+                            for line in stream):
+                        continue
+            if not preview:
+                current = path.lstat()
+                if (_linked(folder.parent) or _linked(folder) or path.resolve().parent != folder
+                        or before.st_ino != current.st_ino or before.st_size != current.st_size
+                        or before.st_mtime_ns != current.st_mtime_ns or current.st_nlink != 1):
+                    report["skipped"] += 1
+                    continue
+                path.unlink()
+            report["count"] += 1
+            report["bytes"] += before.st_size
+        except (OSError, UnicodeError):
+            report["skipped"] += 1
+    return report
 
 
 def retention_preview(root: Path, *, keep_days: int = 90, keep_backups: int = 10,

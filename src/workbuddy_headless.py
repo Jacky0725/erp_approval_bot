@@ -305,6 +305,12 @@ def build_headless_prompt(
         items_payload.append(entry)
     items_json = json.dumps(items_payload, ensure_ascii=False, indent=2)
     header = sanitize_headless_instructions(instructions_text)
+    if state.get("require_query_verification") is False:
+        header = re.sub(r"允许category_consensus例外：[^\n]*", "", header)
+    header += ("\n仅执行启用且适用于本模式的规则。类别优先级以 categories 为准。"
+               "未说明品种、浓度、纯度或规格不代表身份未知。未知氨基酸、未知浓度氨基酸按"
+               "BUS-NOR-AMINO-ACID-001 判普通类，其他已明确且有正式物质族规则的名称同理。"
+               "疑似、衍生物、未明组分不可套用。浓度专项及更高优先级命中仍优先。")
     parts = [header] if header else []
     rules_line = (
         f"规则目录：{batch_dir / 'rules_compact'}（先读取 manifest.json 核对源规则 SHA-256 为 {rules_sha256}，"
@@ -331,7 +337,7 @@ def build_headless_prompt(
              "只查询公开物质名称或CAS，不发送清单、内部编号和规则。按原协议在判断依据首行输出 身份核验：+ 单行JSON。"
              "实际查证成功时填status=verified、searched=true、source_url、verified_name、verified_cas、reason，勿虚构数据。"
              "仅用ERP输入或模型知识时填status=input_only、searched=false、source_url为空、"
-             "verification_basis=erp_input或model_knowledge，提供reason，verified_name和verified_cas留空。"
+             "verification_basis只填erp_input或model_knowledge之一，二者兼用填model_knowledge，提供reason，verified_name和verified_cas留空。"
              "不可虚构来源或声称身份已确认。身份存疑、无法分类时按原规则处理。"
              if state.get("require_query_verification") is False else IDENTITY_INSTRUCTIONS),
             "同一清单内原名、CAS 和配方信息相同的重复试剂须给出一致类别。",
@@ -339,20 +345,33 @@ def build_headless_prompt(
             "候选只作提示，不机械替换胺/氨/铵，不改变盐型、水合态、配方或浓度。"
             "仅有错字时在身份JSON增加spelling_correction字段（纠正后的完整名称字符串），reason说明原名及依据。"
             "疑似错字时先复用已有独立证据，证据不足须在本轮检索原名、纠正名和CAS，核实后再判定。"
-            "不得仅凭模型知识确认纠错。名称与有效ERP CAS冲突时按CAS核实和判定，忽略冲突名称。"
+            "不得仅凭模型知识确认纠错。名称与有效ERP CAS冲突时按CAS核实和判定，忽略冲突名称。",
+            ("无有效ERP CAS且身份存在歧义，列出全部合理候选并依据本批规则分别判定。类别一致采用共同类别，不一致归未知类。"
+               "使用status=category_consensus，candidate_scope={basis:identity_alternatives,complete:true}，"
+               "candidates逐项给出category,rule_ids,all_rules_checked=true；名称、CAS和来源仅按实际掌握情况提供，"
+               "searched如实填写。不声称已确认身份，不选定单一CAS。"
+               "说明如何穷尽合理候选，注意数字/位次缺失、错字及反向编号等价，勿把同物异名当不同候选。"
+               "不能限定范围时归未知类，不用示例子集推断共同类别。"
+               if state.get("require_query_verification") is False else
             "无有效CAS且错字多解或来源身份不一致，逐项核实合理候选。类别一致采用共同类别，不一致归未知类。"
             "使用status=category_consensus，searched=true，candidate_scope={basis:identity_alternatives,complete:true}，"
-            "candidates逐项给出name,cas,category,rule_ids,source_url,all_rules_checked=true，引用真实来源，不选定单一CAS。"
+            "candidates逐项给出name,cas,category,rule_ids,source_url,all_rules_checked=true，引用真实来源，不选定单一CAS。"),
             "只有本条提供已核验本地身份时才能引用local_identity，纯品资料不能冒充该字段。"
             "有真实来源时提供对应verified_name、verified_cas和来源，禁止把猜测当核实结果。",
-            "同清单相同试剂的ERP现有类别是复核参考，依据当前规则比较后给出类别。"
+            "同清单相同试剂的ERP现有类别是复核参考，若结果不同，优先核对原类别对应的规则和证据并说明差异，禁止照抄。"
+            "命中易燃液体仍须核对更高优先级规则，尤其经口急毒数据的单位、途径和最低有效值，"
+            "以及短链取代二胺是否符合LEGACY-ODO-0054的结构条件，不能仅看名称关键词。复用已有资料，避免重复搜索。"
             "local_name_rule、local_aqueous_rule 和 local_named_pure_rule 仅由程序生成，模型不得填写这些 source_ref。",
             "每条 判断依据 须完整写明适用规则及事实来源（模型知识如实标注）。",
+            "首行身份核验必须是单行完整 JSON 对象并以 } 结束，不得加入占位符、注释或省略号。"
+            "逐条核对全部短编号，即使查不到资料也须返回该条复核记录。",
             "按本批 BUS-AQUEOUS-PURE-001：单一已确认溶质的水溶液按该溶质纯品项目类别判定，硫酸、硝酸、高氯酸等浓度专项规则优先，其他已确认危险组分按类别优先级比较。注明采用的纯品依据及原始浓度。",
             "名称尾部括号中的纯度或最低含量（如 99%、70%+）不表示水溶液。明确标注非水溶剂时执行 BUS-MIXTURE-SOLVENT-001，"
             "优先成品 SDS 或闪点，缺少时按主要溶剂体系及可靠资料判定，并比较已确认的其他危险类别；不要把纯品或水溶液类别套到该成品。",
             ("自主区分纯度、含量、水溶性、溶剂和多组分配方。百分比或溶液字样不能证明水为溶剂。"
-             "结合原名、别名、盐型及已核验资料直接给出类别和依据。程序不再补查。"
+             "结合原名、别名、盐型及已核验资料直接给出类别和依据。"
+             + ("已核实身份但关键证据不足时程序最多补查一次。" if state.get("targeted_evidence_repair") else "程序不再补查。")
+             + "仅当身份或配方确实无法确认时按未知类规则写明原因；查询失败不得用未知类兜底。"
              "关键身份或成分不足以判定时保留复核，不得缺证默认普通类。"
              if state.get("model_solution_judgment") else
              "本地溶质仅是提示，复用已给出的纯品资料。缺证时由程序按可靠CAS或标准溶质名称定向补查。"),
@@ -376,6 +395,17 @@ def classify_cli_error(text: str) -> str:
     if RATE_LIMIT_RE.search(text or ""):
         return "rate_limited"
     return "process_failed"
+
+
+def _check_empty_output(raw_stdout: str, raw_stderr: str) -> None:
+    # Some CLI versions exit zero after reporting an HTTP error only to stderr.
+    # Keep proxy addresses and authentication diagnostics out of user logs.
+    if not raw_stdout.strip() and raw_stderr.strip():
+        code = classify_cli_error(raw_stderr)
+        if code == "auth_failed":
+            raise HeadlessError("CodeBuddy 认证失败，请在本机执行 codebuddy.cmd 并使用 /login 重新登录。", code=code)
+        if code == "rate_limited":
+            raise HeadlessError("CodeBuddy 触发限流或额度限制。", code=code)
 
 
 def _parse_cli_events(raw_stdout: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -483,8 +513,10 @@ def parse_cli_output(
     raw_stderr: str = "",
     require_rule_read: bool = False,
     expected_rules_sha256: str = "",
+    rules_proof: str = "",
 ) -> tuple[list[dict[str, str]], dict[str, Any]]:
     """Independently validate CLI envelope, rule-read evidence, batch_id, and complete record set."""
+    _check_empty_output(raw_stdout, raw_stderr)
     events, envelope = _parse_cli_events(raw_stdout)
     read_stats = _inspect_read_events(events, expected_rules_sha256=expected_rules_sha256)
     metadata = {
@@ -525,6 +557,8 @@ def parse_cli_output(
             )
 
     payload = _extract_structured_payload(envelope)
+    if rules_proof and payload.get("rules_proof") != rules_proof:
+        raise HeadlessError("未验证规则首尾标记，拒绝采纳本批结果。", code="permission_denied")
     actual_batch_id = str(payload.get("batch_id") or "").strip()
     if actual_batch_id != expected_batch_id:
         raise HeadlessError(
@@ -706,6 +740,11 @@ def _pid_is_alive(pid: int) -> bool:
         return True
 
 
+def _receipt_limit(row_count: int) -> int:
+    """Bound retained web evidence by distinct model rows, independent of ERP duplicates."""
+    return min(240000, max(80000, 8000 * row_count))
+
+
 class WorkBuddyHeadless:
     """Execute WorkBuddy reagent batches via read-only CodeBuddy CLI."""
 
@@ -720,6 +759,8 @@ class WorkBuddyHeadless:
         self.config = headless_settings(self.workbuddy_config)
         self._popen = popen_factory
         # Lifetime is one approval loop. Only reuse after ERP confirmed the prior row.
+        from workbuddy_session import RuleSession
+        self.rule_session = RuleSession()
         self._judged_groups = {}
         self._poll_interval = max(0.05, float(poll_interval_seconds))
 
@@ -786,6 +827,7 @@ class WorkBuddyHeadless:
                 check_stop=None,
                 batch_id="",
             )
+        _check_empty_output(stdout_text, stderr_text)
         if returncode != 0 and not stdout_text.strip():
             detail = (stderr_text or f"CLI exited with code {returncode}").strip()
             raise HeadlessError(detail[:200], code=classify_cli_error(detail))
@@ -828,17 +870,57 @@ class WorkBuddyHeadless:
         use_json_schema = bool(self.config.get("use_json_schema", True))
         budget = int(timeout_seconds or self.config.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS)
         deadline = time.monotonic() + budget
-        from workbuddy_consistency import reagent_group_key
+        from workbuddy_consistency import classification_key
+        from workbuddy_decision import (engine_for, replay_verified_family, reusable_consensus,
+                                        verified_local_row, verified_memory_row)
+        parents = ({b["batch_id"]: b for b in bridge.batches()}
+                   if any(i.get("rejudges") for i in state["items"]) else {})
+        local_engine = (engine_for(bridge, state) if state.get("model_solution_judgment")
+                        and state.get("rule_first_version") and self.config.get("reuse_verified_local") else None)
+        memory_sources, history = {}, {}
+        if local_engine and not state.get("evidence_model_initial_sha256") and not state.get("rule_decisions_sha256"):
+            from reagent_memory import ReagentMemory
+            memory_sources = ReagentMemory.from_settings(bridge.settings, bridge.root_dir).verified_batch_sources(
+                [i["input"]["试剂名称"] for i in state["items"]])
         representatives, reused, groups = {}, {}, {}
         for item in state["items"]:
             key = item["key"]
-            group = reagent_group_key(item["input"]) if state.get("model_solution_judgment") else None
+            group = classification_key(item["input"]) if state.get("model_solution_judgment") else None
             group = (state.get("rules_sha256"), group or key)
             groups[key] = group
+            if item.get("rejudges"):
+                # Keep an explicit review isolated from same-name peers in this run.
+                group = groups[key] = (state["rules_sha256"], "review", key)
+                verified = replay_verified_family(bridge, state, item, parents)
+                if verified:
+                    row, receipts, source_batch = verified
+                    reused[group] = (item, row, receipts)
+                    item["replayed_evidence_batch"] = source_batch
+                    print(f"[workbuddy] 按当前规则复算已核验来源：{source_batch}。", flush=True)
+                    continue
+                historical = reusable_consensus(bridge, state, item, parents)
+                if historical:
+                    reused[group] = (item, historical, ())
+                    item["reused_consensus_batch"] = item["rejudges"][0]["batch_id"]
+                    continue
+            if local_engine and not item.get("rejudges"):
+                local = verified_local_row(local_engine, item, bridge.settings)
+                if local:
+                    group = groups[key] = (state["rules_sha256"], "local", key)
+                    reused[group] = (item, local, ())
+                    item["local_rule_replay"] = True
+                    continue
             prior = self._judged_groups.get(group)
             if prior and prior[0].get("status") == "saved":
                 reused[group] = prior
-            else:
+                continue
+            if memory_sources and not item.get("rejudges") and group not in representatives:
+                source = memory_sources.get(item["input"]["试剂名称"])
+                replay = verified_memory_row(bridge, state, local_engine, item, source, history)
+                if replay:
+                    reused[group] = replay
+                    continue
+            if group not in reused:
                 representatives.setdefault(group, item)
         request = {**state, "items": list(representatives.values())}
         prompt = build_headless_prompt(
@@ -860,16 +942,32 @@ class WorkBuddyHeadless:
                 bridge.save(state)
 
         def ask(prompt_text: str, request_state: dict[str, Any], call_budget: int):
+            from workbuddy_session import scoped_request
+            mode = self.config.get("rules_mode", "files")
+            cmd = command
+            callbacks = dict(on_pid=record_pid, on_exit=clear_pid, check_stop=check_stop,
+                             batch_id=str(state["batch_id"]))
+            prefix = None
+            if mode != "files" and state.get("compact_rules_sha256"):
+                prefix = self.rule_session.prepare(mode, state, batch_dir, command, self._run_process,
+                                                   min(120, call_budget), callbacks)
+                if prefix:
+                    cmd, prompt_text = scoped_request(prefix, command, prompt_text)
+                    state["rule_input"] = {"mode": mode, "sha256": prefix.digest,
+                                           "parent": prefix.session_id}
+                    bridge.save(state)
+            if mode != "files" and check_stop:
+                check_stop()
+            remaining = min(call_budget, int(deadline - time.monotonic() + 0.999))
+            if remaining <= 0:
+                raise HeadlessError("规则准备超时，未发送明细。", code="timeout")
             with tempfile.TemporaryDirectory(prefix="codebuddy-headless-cwd-") as isolated_cwd:
                 stdout_text, stderr_text, returncode = self._run_process(
-                    command,
+                    cmd,
                     stdin_text=prompt_text,
-                    cwd=Path(isolated_cwd),
-                    timeout_seconds=call_budget,
-                    on_pid=record_pid,
-                    on_exit=clear_pid,
-                    check_stop=check_stop,
-                    batch_id=str(state["batch_id"]),
+                    cwd=Path(self.rule_session.temp.name if prefix and prefix.session_id else isolated_cwd),
+                    timeout_seconds=remaining,
+                    **callbacks,
                 )
 
             if returncode != 0:
@@ -898,17 +996,23 @@ class WorkBuddyHeadless:
                     expected_batch_id=str(state["batch_id"]),
                     expected_record_ids=set(ids),
                     raw_stderr=stderr_text,
-                    require_rule_read=True,
+                    require_rule_read=not prefix,
+                    rules_proof=prefix.proof if prefix else "",
                     expected_rules_sha256=str(state.get("rules_sha256") or ""),
                 )
             except HeadlessError as error:
                 if error.code == "protocol_error":
                     raise BatchResponseError(str(error), code=error.code, metadata=error.metadata) from error
                 raise
+            metadata["rules_mode"] = mode if prefix else "files"
+            if prefix:
+                metadata["rule_input_sha256"] = prefix.digest
             for judgment in judgments:
                 judgment["记录ID"] = ids[judgment["记录ID"]]
             events, _ = _parse_cli_events(stdout_text)
-            return judgments, metadata, web_trace(events)
+            # Bound local receipts per distinct request. A fixed batch cap cut
+            # off dose and route data in larger searches before rule matching.
+            return judgments, metadata, web_trace(events, limit=_receipt_limit(len(ids)))
 
         cached = initial_checkpoint(bridge, state)
         if cached:
@@ -936,6 +1040,10 @@ class WorkBuddyHeadless:
                     if group in representatives and representatives[group] is item:
                         self._judged_groups[group] = (item, row, original_trace)
                 metadata["model_rows"] = len(representatives)
+                count = sum(bool(i.get("reused_consensus_batch")) for i in state["items"])
+                if count:
+                    metadata["reused_consensus_rows"] = count
+                    print(f"[workbuddy] 已本地复算历史候选判定 {count} 条，未重新发送这些记录。", flush=True)
 
         from workbuddy_decision import complete_aqueous_candidates
         complete_aqueous_candidates(bridge, state, judgments)
@@ -952,8 +1060,11 @@ class WorkBuddyHeadless:
             from workbuddy_evidence import record_unverified_judgments
             judgments = record_unverified_judgments(bridge, state, judgments, trace)
             repair_meta = {"evidence_repair_count": 0, "query_verification_required": False}
-            mode = "模型按需检索，程序不补查" if state.get("model_solution_judgment") else "仅处理缺证溶质的定向补查"
-            print(f"[workbuddy evidence] 批次 {state['batch_id']} 未执行全量查询核验；{mode}。", flush=True)
+            if (state.get("targeted_evidence_repair") and state.get("rule_first_version")
+                    and (self.config.get("evidence_repair") or {}).get("enabled") is True):
+                judgments, meta = complete_evidence(bridge, state, judgments, trace, repair_query,
+                                                    targeted=True)
+                repair_meta.update(meta)
         else:
             judgments, repair_meta = complete_evidence(bridge, state, judgments, trace, repair_query,
                 enabled=(self.config.get("evidence_repair") or {}).get("enabled", True) is not False)
@@ -1043,9 +1154,14 @@ class WorkBuddyHeadless:
                     except Exception:
                         pass
 
-            deadline = time.monotonic() + max(1, int(timeout_seconds))
+            started = time.monotonic()
+            deadline = started + max(1, int(timeout_seconds))
+            warned = False
             try:
                 while proc.poll() is None:
+                    if batch_id and not warned and time.monotonic() - started >= 180:
+                        warned = True
+                        print(f"[workbuddy] 批次 {batch_id} 等待模型已满 3 分钟，进程仍在运行；未重复发送。", flush=True)
                     if check_stop is not None:
                         check_stop()
                     else:
@@ -1083,3 +1199,139 @@ class WorkBuddyHeadless:
                     stream.close()
             if on_exit is not None and proc.poll() is not None:
                 on_exit()
+
+
+_SUPPORTED_MODELS_RE = re.compile(r"Currently supported:\s*\(([^)]+)\)", re.IGNORECASE)
+_SUPPORTED_MODELS_CACHE: dict[tuple[str, int], list[str]] = {}
+
+
+def codebuddy_settings_path(workbuddy_config: dict[str, Any] | None = None) -> Path:
+    cfg = headless_settings(workbuddy_config)
+    creds_dir = Path(str(cfg.get("credentials_dir") or "").strip() or (Path.home() / ".codebuddy"))
+    return creds_dir / "settings.json"
+
+
+def parse_codebuddy_supported_models(help_text: str) -> list[str]:
+    match = _SUPPORTED_MODELS_RE.search(str(help_text or ""))
+    if not match:
+        return []
+    models: list[str] = []
+    seen: set[str] = set()
+    for raw in match.group(1).split(","):
+        candidate = raw.strip()
+        if not candidate or candidate in seen:
+            continue
+        try:
+            validated = validate_model_name(candidate, field_label="CodeBuddy 全局模型")
+        except HeadlessError:
+            continue
+        if validated and validated not in seen:
+            seen.add(validated)
+            models.append(validated)
+    return models
+
+
+def list_codebuddy_supported_models(
+    workbuddy_config: dict[str, Any] | None = None,
+    *,
+    force_refresh: bool = False,
+) -> list[str]:
+    paths = discover_headless_cli(workbuddy_config)
+    if paths is None:
+        return []
+    try:
+        mtime_ns = paths.cli_script.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = 0
+    cache_key = (str(paths.cli_script), mtime_ns)
+    if not force_refresh and cache_key in _SUPPORTED_MODELS_CACHE:
+        return list(_SUPPORTED_MODELS_CACHE[cache_key])
+
+    kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 25,
+    }
+    if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    try:
+        completed = subprocess.run(
+            [str(paths.node_executable), str(paths.cli_script), "--help"],
+            **kwargs,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+    parsed = parse_codebuddy_supported_models(f"{completed.stdout or ''}\n{completed.stderr or ''}")
+    if parsed:
+        _SUPPORTED_MODELS_CACHE[cache_key] = parsed
+    return list(parsed)
+
+
+def read_codebuddy_global_model(
+    workbuddy_config: dict[str, Any] | None = None,
+    *,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    path = codebuddy_settings_path(workbuddy_config)
+    cfg = headless_settings(workbuddy_config)
+    headless_override = str(cfg.get("model") or "").strip()
+    supported = list_codebuddy_supported_models(workbuddy_config, force_refresh=force_refresh)
+    model = ""
+    error_message = ""
+    exists = path.is_file()
+    if exists:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                model = str(raw.get("model") or "").strip()
+            else:
+                error_message = "settings.json 根节点不是 JSON 对象"
+        except (OSError, ValueError):
+            error_message = "settings.json 读取或解析失败"
+    payload: dict[str, Any] = {
+        "model": model,
+        "supported_models": supported,
+        "settings_exists": exists,
+        "settings_path": str(path),
+        "headless_override": headless_override,
+        "cli_ready": discover_headless_cli(workbuddy_config) is not None,
+    }
+    if error_message:
+        payload["error"] = error_message
+    return payload
+
+
+def write_codebuddy_global_model(
+    model_name: Any,
+    workbuddy_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    validated = validate_model_name(model_name, field_label="CodeBuddy 全局模型")
+    if not validated:
+        raise ValueError("请选择或输入有效的 CodeBuddy 全局模型名称。")
+
+    path = codebuddy_settings_path(workbuddy_config)
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise ValueError(f"{path} 格式无效，已中止写入以保护原有配置。") from error
+        if not isinstance(data, dict):
+            raise ValueError(f"{path} 根节点不是 JSON 对象，已中止写入以保护原有配置。")
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = {}
+
+    previous = str(data.get("model") or "").strip()
+    data["model"] = validated
+    tmp_path = path.with_name(f"{path.name}.tmp")
+    tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_path, path)
+    return {
+        "saved": True,
+        "model": validated,
+        "previous_model": previous,
+        "settings_path": str(path),
+    }

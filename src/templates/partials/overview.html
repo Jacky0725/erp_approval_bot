@@ -1,13 +1,111 @@
-    <section class="panel overview-command-banner">
+    <section class="cockpit-kpi-grid" aria-label="驾驶舱核心指标">
+      <a class="cockpit-kpi-card" href="/memory" aria-label="查看试剂记忆库与累计判定统计">
+        <div class="cockpit-kpi-top">
+          <span>累计已审批试剂</span>
+        </div>
+        <div class="cockpit-kpi-main">
+          <strong class="cockpit-kpi-value" id="cockpitTotalProcessed">{{ cockpit.total_processed|default(0) }}</strong>
+          <svg class="kpi-sparkline" id="cockpitSparkline" viewBox="0 0 88 34" aria-hidden="true"></svg>
+        </div>
+        <div class="cockpit-kpi-foot">
+          <span class="kpi-delta-pill" id="cockpitTodayDelta">+{{ cockpit.today_count|default(0) }} 今日</span>
+          <span id="cockpitMemorySub">记忆库 {{ cockpit.memory_total|default(0) }} 条</span>
+        </div>
+      </a>
+
+      <a class="cockpit-kpi-card" href="/suggestions" aria-label="查看审批建议结果与高可信复用率">
+        <div class="cockpit-kpi-top">
+          <span>记忆库高可信可复用率</span>
+          <svg width="15" height="15" aria-hidden="true"><use href="#icon-check"/></svg>
+        </div>
+        <div class="cockpit-kpi-main">
+          <strong class="cockpit-kpi-value" id="cockpitReusableRate">{{ cockpit.reusable_rate|default(0) }}%</strong>
+          <svg class="kpi-ring" viewBox="0 0 56 56" aria-hidden="true">
+            <circle class="kpi-ring-track" cx="28" cy="28" r="22"/>
+            <circle class="kpi-ring-fill" id="cockpitReusableRing" cx="28" cy="28" r="22" stroke-dasharray="138.23" stroke-dashoffset="138.23"/>
+          </svg>
+        </div>
+        <div class="cockpit-kpi-foot">
+          <span id="cockpitReusableDetail">可复用 {{ cockpit.memory_reusable|default(0) }} · 核验 {{ cockpit.memory_verified|default(0) }}</span>
+          <span>批次建议 <strong id="suggestionRows">{{ approval.rows }}</strong></span>
+        </div>
+      </a>
+
+      <a class="cockpit-kpi-card{% if (review_queue.pending|default(0)) > 0 %} kpi-alert{% endif %}" id="cockpitReviewCard" href="/review" aria-label="查看待人工复核项">
+        <div class="cockpit-kpi-top">
+          <span>待人工复核</span>
+        </div>
+        <div class="cockpit-kpi-main">
+          <strong class="cockpit-kpi-value" id="manualReview">{{ review_queue.pending }}</strong>
+        </div>
+        <div class="cockpit-kpi-foot">
+          <span>需要人工确认与高风险核验</span>
+        </div>
+      </a>
+
+      <a class="cockpit-kpi-card" href="/run" aria-label="查看 ERP 写入校验与运行控制">
+        <div class="cockpit-kpi-top">
+          <span>ERP 写入校验成功率</span>
+        </div>
+        <div class="cockpit-kpi-main">
+          <strong class="cockpit-kpi-value" id="cockpitWriteRate">{% if cockpit.write_success_rate is not none %}{{ cockpit.write_success_rate }}%{% else %}待运行{% endif %}</strong>
+        </div>
+        <progress class="cockpit-progress" id="cockpitWriteBar" max="100" value="{{ cockpit.write_success_rate if cockpit.write_success_rate is not none else 0 }}" aria-hidden="true"></progress>
+        <div class="cockpit-kpi-foot">
+          <span id="cockpitWriteSub">成功 {{ cockpit.write_success|default(0) }} · 失败 {{ cockpit.write_failure|default(0) }}</span>
+        </div>
+      </a>
+    </section>
+
+    <section class="cockpit-insights-grid" aria-label="审批吞吐与物化特性洞察">
+      <section class="panel cockpit-chart-panel">
+        <div class="panel-title">
+          <div>
+            <h2 id="cockpitTrendTitle">近15日审批吞吐趋势</h2>
+          </div>
+          <span class="cockpit-chart-hint" id="cockpitTrendMeta">记忆库与复核实时聚合</span>
+        </div>
+        <div class="cockpit-trend-wrap" id="cockpitTrendWrap">
+          <svg class="cockpit-trend-svg" id="cockpitTrendSvg" viewBox="0 0 640 240" role="img" aria-labelledby="cockpitTrendTitle"></svg>
+        </div>
+      </section>
+
+      <section class="panel cockpit-chart-panel" aria-label="建议类别分布">
+        <div class="panel-title">
+          <div>
+            <h2>物化特性风险分布</h2>
+          </div>
+          <span class="cockpit-chart-hint" id="suggestionMeta">正在加载…</span>
+        </div>
+        <div id="categoryTags" class="tag-row" hidden></div>
+        <div class="cockpit-donut-layout">
+          <svg class="cockpit-donut-svg" id="cockpitDonutSvg" viewBox="0 0 186 186" role="img" aria-label="物化特性分类环图"></svg>
+          <div class="cockpit-legend-list" id="cockpitDonutLegend"></div>
+        </div>
+        <div id="overviewCategoryBar" class="category-bar-wrap" hidden></div>
+      </section>
+    </section>
+
+    <section class="panel overview-command-banner cockpit-pipeline-panel">
       <div class="overview-command-top">
-        <div>
-          <h2>当前或最近一次任务</h2>
-          <p id="statusLine">等待刷新</p>
+        <div class="pipeline-head-copy">
+          <h2>实时批次流水线</h2>
+          <span class="pipeline-status-sub" id="statusLine">等待刷新</span>
         </div>
         <div class="button-row compact">
-          <a class="ghost-link" href="/run#runControl">停止 / 重启控制</a>
-          <a class="ghost-link" href="/logs">查看运行日志</a>
+          <span class="cockpit-inline-meta">模型 <strong id="llmModel">{{ runtime.llm_model or "-" }}</strong></span>
+          <span class="cockpit-inline-meta">安全门 <strong id="safetyGate">默认关闭</strong></span>
+          <a class="ghost-link" href="/run#runControl">停止 / 重启</a>
+          <a class="ghost-link" href="/logs">运行日志</a>
         </div>
+      </div>
+      <progress class="cockpit-progress cockpit-pipeline-progress" id="cockpitPipelineProgress" max="100" value="0" aria-hidden="true"></progress>
+      <div class="pipeline-stepper" id="cockpitPipelineStepper" aria-label="五阶段自动化流水线">
+        <div class="pipeline-node" data-stage="1"><span class="pipeline-node-dot">1</span><span class="pipeline-node-label">1. ERP 待办读取</span></div>
+        <div class="pipeline-node" data-stage="2"><span class="pipeline-node-dot">2</span><span class="pipeline-node-label">2. 化学检索与 CAS 核验</span></div>
+        <div class="pipeline-node" data-stage="3"><span class="pipeline-node-dot">3</span><span class="pipeline-node-label">3. LLM 与规则判定</span></div>
+        <div class="pipeline-node" data-stage="4"><span class="pipeline-node-dot">4</span><span class="pipeline-node-label">4. ERP 写入与回读校验</span></div>
+        <div class="pipeline-node" data-stage="5"><span class="pipeline-node-dot">5</span><span class="pipeline-node-label">5. 生成试剂库 / 审批</span></div>
       </div>
       <div class="overview-command-meta">
         <div class="meta-tile"><span>任务动作</span><strong id="currentAction">-</strong></div>
@@ -17,60 +115,6 @@
         <div class="meta-tile"><span>本次目标</span><strong id="runTargetLists">-</strong></div>
       </div>
       <div class="timeline" id="workflowSteps" aria-label="此任务的执行步骤" hidden></div>
-    </section>
-
-    <section class="metrics">
-      <a class="metric-link" href="/suggestions" aria-label="查看审批建议结果">
-        <article>
-          <div class="metric-head">
-            <span>建议结果</span>
-            <svg class="metric-icon" width="18" height="18" aria-hidden="true"><use href="#icon-suggestions"/></svg>
-          </div>
-          <strong id="suggestionRows">{{ approval.rows }}</strong>
-          <span class="metric-sub">点击查看完整判定证据</span>
-        </article>
-      </a>
-      <a class="metric-link" href="/review" aria-label="查看待人工复核项">
-        <article>
-          <div class="metric-head">
-            <span>待人工复核</span>
-            <svg class="metric-icon" width="18" height="18" aria-hidden="true"><use href="#icon-review"/></svg>
-          </div>
-          <strong id="manualReview">{{ review_queue.pending }}</strong>
-          <span class="metric-sub">需要人工确认的记录</span>
-        </article>
-      </a>
-      <a class="metric-link" href="/memory" aria-label="前往试剂记忆库">
-        <article>
-          <div class="metric-head">
-            <span>当前大模型</span>
-            <svg class="metric-icon" width="18" height="18" aria-hidden="true"><use href="#icon-memory"/></svg>
-          </div>
-          <strong id="llmModel">{{ runtime.llm_model or "-" }}</strong>
-          <span class="metric-sub">主判定模型配置</span>
-        </article>
-      </a>
-      <a class="metric-link" href="/settings" aria-label="查看安全门设置">
-        <article>
-          <div class="metric-head">
-            <span>自动通过安全门</span>
-            <svg class="metric-icon" width="18" height="18" aria-hidden="true"><use href="#icon-shield"/></svg>
-          </div>
-          <strong id="safetyGate">默认关闭</strong>
-          <span class="metric-sub">Web UI 默认不自动点击通过</span>
-        </article>
-      </a>
-    </section>
-
-    <section class="panel" aria-label="建议类别分布">
-      <div class="panel-title">
-        <div>
-          <h2>物化特性分类分布</h2>
-          <p id="suggestionMeta">正在加载建议摘要…</p>
-        </div>
-        <div id="categoryTags" class="tag-row"></div>
-      </div>
-      <div id="overviewCategoryBar" class="category-bar-wrap" hidden></div>
     </section>
 
     <details class="panel data-health-panel" id="dataHealthPanel">

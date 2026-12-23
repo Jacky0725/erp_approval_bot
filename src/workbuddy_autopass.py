@@ -47,6 +47,9 @@ class WorkBuddyAutoPass:
         self.bridge.audit.info(json.dumps({"event": "workbuddy_auto_pass", "list_number": number,
             "task_id": os.getenv("AUTOMATION_TASK_ID", ""), "state": state, "reason": reason},
             ensure_ascii=False))
+        from dingtalk_readonly import SUBMISSION, record, submission_reason
+        if number.startswith("SJ") and number[2:].isascii() and number[2:].isdigit() and state in SUBMISSION:
+            record(self.bot.root_dir, "submissions", number, {"state": state, "reason": submission_reason(state, reason)})
         print(f"[workbuddy auto_pass] {number}: {state}" + (f"；{reason}" if reason else ""), flush=True)
 
     def local_block(self, number: str) -> str:
@@ -67,6 +70,10 @@ class WorkBuddyAutoPass:
             except Exception as error:
                 return f"试剂库重新核对未通过：{error}"
         batches = self.bridge.batches()
+        from workbuddy_decision import saved_list_block
+        issue = saved_list_block(self.bridge, batches, number)
+        if issue:
+            return issue
         rejudged = rejudged_review_keys(batches)
         for batch in batches:
             items = [item for item in batch["items"] if item["input"]["试剂清单号"] == number
@@ -78,6 +85,8 @@ class WorkBuddyAutoPass:
             for item in items:
                 if item["status"] != "saved" or item.get("error_code"):
                     return "存在未保存或失败明细"
+                if item.get("model_adopted_unverified"):
+                    return "存在已保存但仍待核验的 AI 判定"
                 if (self.bot.approval_write_mode() == "generate_library" or batch.get("generate_library")):
                     if (item.get("library") or {}).get("status") not in {"created_verified", "existing_unchanged"}:
                         name = str(item.get("input", {}).get("试剂名称") or "未命名试剂")
@@ -109,6 +118,16 @@ class WorkBuddyAutoPass:
                                 str(row.get("type") or ""), str(row.get("desc") or ""))
         if len(parent_ids) != 1:
             raise ValueError("ERP 清单父记录不唯一")
+        for batch in self.bridge.batches():
+            for item in batch["items"]:
+                original = item["input"]
+                if (item["status"] != "saved" or not item.get("erp_category")
+                        or original.get("试剂清单号") != number):
+                    continue
+                current = result.get(str(original.get("_erp_record_id") or ""))
+                if (not current or current[1:4] != (original.get("试剂名称", ""),
+                                                  original.get("CAS号", ""), item["erp_category"])):
+                    raise ValueError(f"序号 {original.get('序号', '')} 的 ERP 记录与保存回执不一致")
         if conflicting_groups([(r, str(r.get("物化特性") or "")) for r in records]):
             raise ValueError("同单重复试剂当前分类不一致，禁止整单提交")
         return result

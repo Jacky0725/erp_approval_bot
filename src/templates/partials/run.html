@@ -1,3 +1,11 @@
+    <div class="triage-toolbar" role="navigation" aria-label="任务作业台分段切换">
+      <div class="seg-tabs">
+        <a class="seg-tab active" href="/run" aria-current="page">批次发令与控制</a>
+        <a class="seg-tab" href="/logs">全屏诊断日志</a>
+      </div>
+      <span class="field-note">勾选 ERP 待办清单后一键启动，下方同步查看实时运行日志流</span>
+    </div>
+
     <section class="run-panel" id="run">
       <form id="runForm">
         <input type="hidden" name="target_list_numbers" value="">
@@ -146,7 +154,7 @@
                       <label>每批判定条数
                         <select name="workbuddy_batch_size">
                           {% for size, minutes in [(20, 15), (30, 20), (50, 25)] %}
-                          <option value="{{ size }}"{% if size not in runtime.workbuddy_accepted_batch_sizes|default([20]) and size != runtime.workbuddy_batch_size_canary|default(0) %} disabled{% endif %}>{{ size }} 条 / {{ minutes }} 分钟{% if size not in runtime.workbuddy_accepted_batch_sizes|default([20]) %}（{% if size == runtime.workbuddy_batch_size_canary|default(0) %}指定清单试跑{% else %}待验收{% endif %}）{% endif %}</option>
+                          <option value="{{ size }}"{% if size == runtime.workbuddy_batch_size|default(20) and size in runtime.workbuddy_accepted_batch_sizes|default([20]) %} selected{% endif %}{% if size not in runtime.workbuddy_accepted_batch_sizes|default([20]) and size != runtime.workbuddy_batch_size_canary|default(0) %} disabled{% endif %}>{{ size }} 条 / {{ minutes }} 分钟{% if size not in runtime.workbuddy_accepted_batch_sizes|default([20]) %}（{% if size == runtime.workbuddy_batch_size_canary|default(0) %}指定清单试跑{% else %}待验收{% endif %}）{% endif %}</option>
                           {% endfor %}
                         </select>
                       </label>
@@ -174,18 +182,20 @@
             <section class="run-danger-zone" id="runControl" aria-label="运行停止与程序控制">
               <h3>停止与程序控制</h3>
               <p class="field-note">运行中优先使用安全停止；紧急强制停止可能留下待核对操作。重启、退出仅在任务空闲且无待核对批次时可用。</p>
-              <div class="run-action-group">
-                <span>运行停止控制</span>
-                <div class="button-row">
-                  <button type="button" id="safeStopRunButton">安全停止</button>
-                  <button type="button" id="stopRunButton" class="danger-button">紧急强制停止</button>
+              <div class="run-danger-groups">
+                <div class="run-action-group">
+                  <span>运行停止控制</span>
+                  <div class="button-row">
+                    <button type="button" id="safeStopRunButton">安全停止</button>
+                    <button type="button" id="stopRunButton" class="danger-button">紧急强制停止</button>
+                  </div>
                 </div>
-              </div>
-              <div class="run-action-group">
-                <span>程序生命周期</span>
-                <div class="button-row">
-                  <button type="button" id="restartRunButton">重启程序</button>
-                  <button type="button" id="exitProgramButton" class="danger-button">退出程序</button>
+                <div class="run-action-group">
+                  <span>程序生命周期</span>
+                  <div class="button-row">
+                    <button type="button" id="restartRunButton">重启程序</button>
+                    <button type="button" id="exitProgramButton" class="danger-button">退出程序</button>
+                  </div>
                 </div>
               </div>
               <details class="run-advanced-ops">
@@ -201,21 +211,50 @@
         </div>
       </form>
 
-      <section class="panel run-control-footer">
-        <div class="run-control-meta">
-          <span>任务：<strong id="controlTaskId" class="mono">-</strong></span>
-          <span>控制状态：<strong id="controlTaskState">-</strong></span>
-          <span>当前操作：<strong id="controlTaskPhase">-</strong></span>
+      <details id="runLiveLogDetails" class="run-collapsible-panel run-live-terminal run-live-terminal-wide" aria-label="实时运行日志流">
+        <summary class="run-collapsible-summary log-terminal-bar">
+          <div class="run-collapsible-title">
+            <span class="run-collapse-caret" aria-hidden="true"></span>
+            <span class="terminal-live-dot" aria-hidden="true"></span>
+            <strong>实时运行日志流</strong>
+            <span id="runLiveLogPreview" class="run-summary-preview">已收起 · 点击展开查看最新输出</span>
+          </div>
+          <div class="run-collapsible-actions button-row">
+            <button type="button" id="runLiveLogRefresh">刷新</button>
+            <a class="ghost-link" href="/logs">全屏日志</a>
+            <span id="runLiveLogToggleLabel" class="run-collapse-label">展开</span>
+          </div>
+        </summary>
+        <pre id="runLiveLogBox">正在读取最近运行输出…</pre>
+      </details>
+
+      <details id="runControlFooterDetails" class="panel run-collapsible-panel run-control-footer" aria-label="任务状态与待核对记录">
+        <summary class="run-collapsible-summary run-control-summary">
+          <div class="run-collapsible-title">
+            <span class="run-collapse-caret" aria-hidden="true"></span>
+            <strong>任务状态与待核对记录</strong>
+            <div class="run-control-summary-pills">
+              <span>任务 <strong id="controlTaskId" class="mono">-</strong></span>
+              <span>控制状态 <strong id="controlTaskState">-</strong></span>
+              <span>当前操作 <strong id="controlTaskPhase">-</strong></span>
+              <span id="stoppedTasksBadge" class="run-stopped-badge">待核对 0 条</span>
+            </div>
+          </div>
+          <div class="run-collapsible-actions">
+            <span id="runControlToggleLabel" class="run-collapse-label">展开</span>
+          </div>
+        </summary>
+        <div class="run-control-body">
+          <h3>人工停止 / 待核对任务</h3>
+          <p class="muted">旧任务已结束但仍阻止重启时，可清除本地任务状态。清除后不能恢复该旧任务；ERP 结果、批次文件和审计记录保留。</p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>任务</th><th>链路</th><th>停止位置</th><th>已保存 / 待入库</th><th>人工核对</th><th>操作</th></tr>
+              </thead>
+              <tbody id="stoppedTasksTable"></tbody>
+            </table>
+          </div>
         </div>
-        <h3>人工停止 / 待核对任务</h3>
-        <p class="muted">旧任务已结束但仍阻止重启时，可清除本地任务状态。清除后不能恢复该旧任务；ERP 结果、批次文件和审计记录保留。</p>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr><th>任务</th><th>链路</th><th>停止位置</th><th>已保存 / 待入库</th><th>人工核对</th><th>操作</th></tr>
-            </thead>
-            <tbody id="stoppedTasksTable"></tbody>
-          </table>
-        </div>
-      </section>
+      </details>
     </section>

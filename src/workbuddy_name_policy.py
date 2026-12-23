@@ -4,10 +4,11 @@ These permissions establish a business category, never a molecular identity/CAS.
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from reagent_identity import ReagentIdentityResolver
-from reagent_name_rules import direct_unknown_name_reason
+from reagent_name_rules import direct_unknown_name_reason, known_family_rule
 from rule_engine import RuleEngine
 
 CONTAINER_RULE_IDS = frozenset({
@@ -16,6 +17,7 @@ CONTAINER_RULE_IDS = frozenset({
 })
 
 NAME_RULE_IDS = frozenset({
+    "BUS-NOR-AMINO-ACID-001",
     "BUS-NOR-BIO-CULTURE-001", "BUS-NOR-BIO-MACRO-001", "BUS-NOR-BIO-BUFFER-001",
     "BUS-NOR-DRUG-DICT-001", "BUS-NOR-DRUG-FORM-KEYWORDS-001",
     "BUS-NOR-DRUG-KW-ANTIINFECT-001", "BUS-NOR-DRUG-KW-CARDIO-001",
@@ -30,6 +32,11 @@ def name_rule_decision(engine: RuleEngine, record: dict[str, Any], evidence: str
     cas = str(record.get("CAS号") or "").strip()
     if not name or direct_unknown_name_reason(name):
         return None
+    family = known_family_rule(name)
+    if family and (record.get("desc") or record.get("_formulation_spec")):
+        metadata = str(record.get("desc") or "") + str(record.get("_formulation_spec") or "")
+        if re.search("疑似|可能|另含|添加|配方|成分|组分|衍生物|溶剂|混有|复配", metadata):
+            return None
     # Enabled non-reagent container overrides (for example, empty bottles)
     # classify the vessel directly without verifying former contents.
     container = engine._explicit_non_reagent_container_rule({"reagent_name": name, "cas": cas})
@@ -42,7 +49,7 @@ def name_rule_decision(engine: RuleEngine, record: dict[str, Any], evidence: str
         return None
     info = {"reagent_name": name, "evidence": evidence, "ordinary_evidence_complete": True}
     hits = sorted({rule.rule_id for rule in engine.rules
-                   if rule.rule_id in NAME_RULE_IDS and rule.category == "普通类"
+                   if (rule.rule_id in NAME_RULE_IDS or rule.rule_id == family) and rule.category == "普通类"
                    and engine._structured_rule_hits(rule, {"reagent_name": name})})
     if not hits:
         return None

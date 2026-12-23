@@ -3,42 +3,45 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light dark">
+  <meta name="color-scheme" content="dark">
   <script src="/static/js/theme-init.js?v={{ static_version }}"></script>
   <meta name="reagent-csrf" content="{{ csrf_token }}">
   <title>{{ page.title }} - 试剂审批自动化控制台</title>
   <link rel="icon" type="image/svg+xml" href="/static/reagent-logo.svg">
-  <link rel="stylesheet" href="/static/dashboard.css?v={{ static_version }}">
+  <link rel="stylesheet" href="/static/cryo-glass.css?v={{ static_version }}">
 </head>
 <body data-page="{{ active_page }}">
+  <div class="ambient-canvas" aria-hidden="true"></div>
+  <div class="ambient-grain" aria-hidden="true"></div>
+
   <svg class="svg-sprite" aria-hidden="true" width="0" height="0">
     <defs>
       <symbol id="icon-overview" viewBox="0 0 24 24">
-        <rect x="3" y="3" width="7" height="9" rx="1.5"/>
-        <rect x="14" y="3" width="7" height="5" rx="1.5"/>
-        <rect x="14" y="12" width="7" height="9" rx="1.5"/>
-        <rect x="3" y="16" width="7" height="5" rx="1.5"/>
+        <rect x="3" y="3" width="7.5" height="8.5" rx="2"/>
+        <rect x="13.5" y="3" width="7.5" height="5.5" rx="2"/>
+        <rect x="13.5" y="11.5" width="7.5" height="9.5" rx="2"/>
+        <rect x="3" y="14.5" width="7.5" height="6.5" rx="2"/>
       </symbol>
       <symbol id="icon-run" viewBox="0 0 24 24">
         <circle cx="12" cy="12" r="9"/>
-        <polygon points="10 8 16 12 10 16 10 8" fill="currentColor" stroke="none"/>
+        <polygon points="10 8.5 16 12 10 15.5 10 8.5"/>
       </symbol>
       <symbol id="icon-suggestions" viewBox="0 0 24 24">
-        <path d="M9 3h6m-5 0v5.5L5.2 17.4A2.5 2.5 0 0 0 7.4 21h9.2a2.5 2.5 0 0 0 2.2-3.6L14 8.5V3"/>
-        <path d="M8.5 15.5h7"/>
+        <path d="M9 3h6m-5 0v5.4L5.2 17.5A2.5 2.5 0 0 0 7.4 21h9.2a2.5 2.5 0 0 0 2.2-3.5L14 8.4V3"/>
+        <path d="M8.5 15h7"/>
       </symbol>
       <symbol id="icon-review" viewBox="0 0 24 24">
-        <path d="M9 11l3 3L22 4"/>
-        <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>
+        <path d="M9 11l3 3L21 5"/>
+        <path d="M20 12v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9"/>
       </symbol>
       <symbol id="icon-memory" viewBox="0 0 24 24">
-        <ellipse cx="12" cy="5" rx="8" ry="3"/>
-        <path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/>
-        <path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/>
+        <ellipse cx="12" cy="5.5" rx="8" ry="3"/>
+        <path d="M4 5.5v6.5c0 1.66 3.58 3 8 3s8-1.34 8-3V5.5"/>
+        <path d="M4 12v6.5c0 1.66 3.58 3 8 3s8-1.34 8-3V12"/>
       </symbol>
       <symbol id="icon-settings" viewBox="0 0 24 24">
         <circle cx="12" cy="12" r="3"/>
-        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+        <path d="M12 2v2.5M12 19.5V22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M2 12h2.5M19.5 12H22M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/>
       </symbol>
       <symbol id="icon-artifacts" viewBox="0 0 24 24">
         <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
@@ -100,50 +103,84 @@
         <line x1="18" y1="6" x2="6" y2="18"/>
         <line x1="6" y1="6" x2="18" y2="18"/>
       </symbol>
+      <symbol id="icon-plus" viewBox="0 0 24 24">
+        <line x1="12" y1="5" x2="12" y2="19"/>
+        <line x1="5" y1="12" x2="19" y2="12"/>
+      </symbol>
+      <symbol id="icon-sidebar" viewBox="0 0 24 24">
+        <rect x="3" y="4" width="18" height="16" rx="2.5"/>
+        <line x1="9" y1="4" x2="9" y2="20"/>
+      </symbol>
     </defs>
   </svg>
 
   <aside class="sidebar">
     <div class="brand">
-      <img class="brand-mark" src="/static/reagent-logo.svg" width="38" height="38" alt="">
+      <div class="brand-orb" aria-hidden="true">
+        <svg width="20" height="20"><use href="#icon-suggestions"/></svg>
+      </div>
       <div class="brand-copy">
-        <strong>试剂审批自动化</strong>
-        <span>Lab Precision · v{{ runtime.app_version }}</span>
+        <strong>试剂审批控制台</strong>
+        <span>Cryo-Glass · v{{ runtime.app_version }}</span>
       </div>
     </div>
-    <button type="button" class="sidebar-toggle" id="sidebarToggle" aria-label="收起侧边栏" aria-expanded="true">
-      <svg class="sidebar-toggle-svg" width="14" height="14" aria-hidden="true"><use href="#icon-chevron"/></svg>
+
+    <button type="button" class="cmd-trigger" id="cmdPaletteTrigger" aria-label="打开全局检索与命令面板">
+      <svg width="14" height="14" aria-hidden="true"><use href="#icon-search"/></svg>
+      <span>全局检索 / 命令</span>
+      <kbd>Ctrl K</kbd>
     </button>
+
     <nav aria-label="主导航">
-      {% for group, page_ids in [('审批工作台', ['overview', 'run', 'suggestions', 'review']), ('管理与运维', ['memory', 'settings', 'artifacts', 'logs'])] %}
-      <div class="nav-group" role="group" aria-label="{{ group }}">
-        <span class="nav-group-label" aria-hidden="true">{{ group }}</span>
-        {% for page_id in page_ids if page_id in pages %}
-        {% set item = pages[page_id] %}
-        <a class="{{ 'active' if active_page == page_id else '' }}" href="{{ item.path }}" title="{{ item.label }}"{% if active_page == page_id %} aria-current="page"{% endif %}>
-          <svg class="nav-icon" width="18" height="18" aria-hidden="true"><use href="#icon-{{ page_id }}"/></svg>
-          <span class="nav-label">{{ item.label }}</span>
-        </a>
-        {% endfor %}
-      </div>
+      {% set nav_items = [
+        ('overview', '/', '总览驾驶舱', 'icon-overview', ['overview']),
+        ('run', '/run', '任务作业台', 'icon-run', ['run', 'logs']),
+        ('triage', '/suggestions', '核验中心', 'icon-review', ['suggestions', 'review']),
+        ('memory', '/memory', '试剂知识库', 'icon-memory', ['memory']),
+        ('settings', '/settings', '运维与设置', 'icon-settings', ['settings', 'artifacts'])
+      ] %}
+      {% for key, href, label, icon_id, active_keys in nav_items %}
+      {% set is_active = active_page in active_keys %}
+      <a class="{{ 'active' if is_active else '' }}" href="{{ href }}" title="{{ label }}"{% if is_active %} aria-current="page"{% endif %}>
+        <svg class="nav-icon" width="18" height="18" aria-hidden="true"><use href="#{{ icon_id }}"/></svg>
+        <span class="nav-label">{{ label }}</span>
+        {% if key == 'triage' %}
+        <span class="nav-count-badge" id="navReviewBadge"{% if not (review_queue.pending|default(0)) %} hidden{% endif %}>{{ review_queue.pending|default(0) }}</span>
+        {% endif %}
+      </a>
       {% endfor %}
     </nav>
-    <div class="sidebar-footer" aria-hidden="true">
-      <span class="sidebar-mode-tag">{{ "正式安装版" if runtime.app_frozen else "源码运行" }}</span>
+
+    <div class="sidebar-footer">
+      <div class="rail-status-card">
+        <span class="status-dot-live" aria-hidden="true"></span>
+        <div class="rail-status-copy">
+          <strong>{{ "WorkBuddy CLI" if runtime.workbuddy_dispatch_mode == "headless" else "WorkBuddy 桌面" }}</strong>
+          <span>{{ "正式安装版" if runtime.app_frozen else "源码运行" }} · 本地守护</span>
+        </div>
+      </div>
     </div>
   </aside>
 
   <main class="shell" id="overview">
     <header class="topbar">
       <div class="page-heading">
-        <div class="page-heading-meta">
-          <span class="eyebrow">试剂审批控制台</span>
-        </div>
-        <h1>{{ page.title }}</h1>
+        <button type="button" class="icon-toggle-btn sidebar-toggle" id="sidebarToggle" aria-label="隐藏左侧菜单" title="隐藏或展开左侧菜单" aria-expanded="true">
+          <svg class="sidebar-toggle-svg" width="16" height="16" aria-hidden="true"><use href="#icon-sidebar"/></svg>
+        </button>
+        <h1>
+          {% if active_page == "overview" %}审批驾驶舱
+          {% elif active_page in ["run", "logs"] %}任务作业台
+          {% elif active_page in ["suggestions", "review"] %}核验中心
+          {% elif active_page == "memory" %}试剂知识库
+          {% elif active_page in ["settings", "artifacts"] %}运维与设置
+          {% else %}{{ page.title }}{% endif %}
+        </h1>
         <p class="page-description">{{ page.description }}</p>
       </div>
       <div class="command-strip">
         <span id="runBadge" class="badge" role="status">读取中</span>
+        <span id="topbarSafetyPill" class="pill topbar-gate-pill">安全门 <strong id="topbarSafetyGate">{{ "自动通过" if runtime.auto_pass == "true" else "受控" }}</strong></span>
         <button type="button" id="themeToggle" class="icon-toggle-btn theme-toggle" aria-label="切换深浅主题" title="切换深浅主题">
           <svg class="theme-icon-sun" width="16" height="16" aria-hidden="true"><use href="#icon-sun"/></svg>
           <svg class="theme-icon-moon" width="16" height="16" aria-hidden="true"><use href="#icon-moon"/></svg>
@@ -171,6 +208,12 @@
             <a class="ghost-link" href="/settings">修改设置</a>
           </div>
         </details>
+        {% if active_page != "run" %}
+        <a class="btn-cta primary" href="/run">
+          <svg width="14" height="14" aria-hidden="true"><use href="#icon-plus"/></svg>
+          发起批次审批
+        </a>
+        {% endif %}
       </div>
     </header>
 
@@ -182,6 +225,18 @@
 
     {% block content %}{% endblock %}
   </main>
+
+  <dialog id="cmdPaletteDialog" class="cmd-dialog" aria-labelledby="cmdPaletteTitle">
+    <h2 id="cmdPaletteTitle" class="sr-only">全局检索与快捷命令</h2>
+    <div class="cmd-search-head">
+      <svg width="16" height="16" aria-hidden="true"><use href="#icon-search"/></svg>
+      <input id="cmdPaletteInput" type="search" placeholder="输入试剂名称、CAS 号检索记忆库，或直达工作区…" autocomplete="off">
+      <button type="button" id="cmdPaletteClose" class="icon-toggle-btn" aria-label="关闭命令面板">
+        <svg width="14" height="14" aria-hidden="true"><use href="#icon-close"/></svg>
+      </button>
+    </div>
+    <div id="cmdPaletteResults" class="cmd-results" role="listbox" aria-label="检索结果与快捷命令"></div>
+  </dialog>
 
   <dialog id="confirmDialog" class="confirm-dialog" aria-labelledby="confirmDialogTitle">
     <div class="confirm-dialog-head">
@@ -203,6 +258,7 @@
 
   <script id="dashboard-data" type="application/json">{{ dashboard_data | tojson }}</script>
   <script src="/static/js/ui-shell.js?v={{ static_version }}" defer></script>
+  <script src="/static/js/cockpit.js?v={{ static_version }}" defer></script>
   <script src="/static/dashboard.js?v={{ static_version }}" defer></script>
 </body>
 </html>

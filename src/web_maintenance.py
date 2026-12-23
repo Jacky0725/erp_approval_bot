@@ -43,6 +43,15 @@ def operational_controls(form: dict) -> dict:
         except (InvalidOperation, ValueError):
             raise ValueError("日志归档大小须为 0–1024 MiB；0 表示关闭归档。") from None
         updates["maintenance"] = {"audit_log_max_bytes": int(size)}
+        if form.get("auto_cleanup") != "" and "auto_cleanup" in form:
+            if form["auto_cleanup"] not in ("true", "false"):
+                raise ValueError("自动清理开关无效。")
+            updates["maintenance"]["auto_cleanup"] = enabled(form["auto_cleanup"])
+            for key in ("snapshot_days", "log_days"):
+                days = str(form.get(key, ""))
+                if not days.isdecimal() or not 1 <= int(days) <= 3650:
+                    raise ValueError("保留天数须为 1 至 3650 的整数。")
+                updates["maintenance"][key] = int(days)
     return updates
 
 
@@ -52,6 +61,9 @@ def operational_snapshot(settings: dict, environment=None) -> dict:
     maintenance = settings.get("maintenance") or {}
     return {
         "web_maintenance_controls_available": True,
+        "auto_cleanup": maintenance.get("auto_cleanup", True) is True,
+        "snapshot_days": maintenance.get("snapshot_days", 30),
+        "log_days": maintenance.get("log_days", 90),
         "enable_llm_manual_review_advice": enabled(environment.get("ENABLE_LLM_MANUAL_REVIEW_ADVICE", approval.get("enable_llm_manual_review_advice", True))),
         "llm_manual_review_advice_mode": str(approval.get("llm_manual_review_advice_mode") or "batch"),
         "adopt_llm_second_opinion_when_rule_unresolved": enabled(environment.get("ADOPT_LLM_SECOND_OPINION_WHEN_RULE_UNRESOLVED", approval.get("adopt_llm_second_opinion_when_rule_unresolved", False))),

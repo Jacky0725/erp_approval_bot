@@ -9,12 +9,43 @@ import pytest
 from web_maintenance import operational_controls, operational_snapshot, quick_storage_benchmark, MIB
 
 
+def test_idle_cleanup_policy_and_legacy_forms():
+    legacy = {"maintenance_config_present": "true", "audit_log_max_mib": "10"}
+    assert operational_controls(legacy)["maintenance"] == {"audit_log_max_bytes": 10 * MIB}
+    form = dict(legacy, auto_cleanup="false", snapshot_days="31", log_days="92")
+    policy = operational_controls(form)["maintenance"]
+    assert policy == dict(auto_cleanup=False, snapshot_days=31, log_days=92, audit_log_max_bytes=10 * MIB)
+    assert not operational_snapshot({"maintenance": policy})["auto_cleanup"]
+    for bad in ("0", "-1", "1.5", "3651"):
+        with pytest.raises(ValueError):
+            operational_controls(dict(form, log_days=bad))
+
+
+def test_storage_cleanup_guard(monkeypatch, tmp_path):
+    import web_app
+    manager = Mock(_lock=threading.RLock(), running=True, _shutting_down=False)
+    manager._unsettled_workbuddy_startup.return_value = False
+    monkeypatch.setattr(web_app, "manager", manager)
+    monkeypatch.setattr(web_app, "ROOT_DIR", tmp_path)
+    monkeypatch.setattr(web_app, "load_settings", lambda: {"maintenance": {"snapshot_days": 35}})
+    cleanup = Mock(return_value={"count": 0})
+    monkeypatch.setattr(web_app, "cleanup_closed_files", cleanup)
+    assert web_app._idle_cleanup() is None
+    manager.running = False
+    with web_app.maintenance_benchmark_lock:
+        assert web_app._idle_cleanup() is None
+    cleanup.assert_not_called()
+    assert web_app._idle_cleanup() == {"count": 0}
+    cleanup.assert_called_once_with(tmp_path, snapshot_days=35, log_days=90, preview=False)
+
+
 def test_snapshot_respects_existing_policy_and_environment():
     settings = {"approval": {"enable_llm_manual_review_advice": True, "llm_manual_review_advice_mode": "on_demand",
                              "adopt_llm_second_opinion_when_rule_unresolved": True},
                 "maintenance": {"audit_log_max_bytes": 0}}
     assert operational_snapshot(settings, {}) == {
         "web_maintenance_controls_available": True,
+        "auto_cleanup": True, "snapshot_days": 30, "log_days": 90,
         "enable_llm_manual_review_advice": True, "llm_manual_review_advice_mode": "on_demand",
         "adopt_llm_second_opinion_when_rule_unresolved": True, "audit_log_max_mib": 0,
     }

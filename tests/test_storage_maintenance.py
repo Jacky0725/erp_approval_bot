@@ -19,6 +19,52 @@ from review_queue_storage import QueueCheckpoint, recover_review_queue
 from storage_maintenance import retention_preview
 
 
+def test_idle_cleanup_whitelist_and_protection(tmp_path):
+    from storage_maintenance import cleanup_closed_files
+    folder = tmp_path / "data/logs"
+    folder.mkdir(parents=True)
+    allowed = {"write_mode_multi_page_12.png", "write_mode_single_page_6.html",
+               "bot.20260101_112233_123456.123.1234abcd.log"}
+    protected = {"write_mode_multi_page_8.png", "write_fail_8_attempt1_error.png",
+                 "bot.log", "db_backup.sqlite", "manual.png", "pending.html",
+                 "bot.20260101_112233_123456.123.1234abce.log"}
+    for name in allowed | protected:
+        path = folder / name
+        path.write_text("stamp INFO approval_decision" if name in protected else "stamp INFO ready")
+        os.utime(path, (1000000000, 1000000000))
+    fresh = folder / "write_mode_multi_page_7.png"
+    fresh.touch()
+    assert cleanup_closed_files(tmp_path)["count"] == 3
+    assert all((folder / name).exists() for name in allowed)
+    assert cleanup_closed_files(tmp_path, preview=False)["count"] == 3
+    assert {f.name for f in folder.iterdir()} == protected | {fresh.name}
+    assert not cleanup_closed_files(tmp_path, preview=False)["count"]
+
+
+def test_cleanup_avoids_hardlinks_and_races(tmp_path, monkeypatch):
+    from storage_maintenance import cleanup_closed_files
+    folder = tmp_path / "data/logs"
+    folder.mkdir(parents=True)
+    path = folder / "write_mode_multi_page_2.png"
+    path.touch()
+    os.utime(path, (1000000000, 1000000000))
+    link = tmp_path / "outside"
+    os.link(path, link)
+    assert not cleanup_closed_files(tmp_path, preview=False)["count"]
+    link.unlink()
+    original = Path.lstat
+    calls = []
+    def changed(p):
+        if p == path:
+            calls.append(p)
+            if len(calls) == 2:
+                path.write_bytes(b"updated")
+        return original(p)
+    monkeypatch.setattr(Path, "lstat", changed)
+    assert not cleanup_closed_files(tmp_path, preview=False)["count"]
+    assert path.exists()
+
+
 def test_memory_uses_one_connection_and_no_repeated_ddl(tmp_path):
     ReagentMemory(tmp_path).add_record(raw_name="测试样本", final_category="普通类")
     real_connect = sqlite3.connect

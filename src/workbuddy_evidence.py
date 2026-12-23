@@ -9,19 +9,13 @@ import re
 from typing import Any, Callable
 
 from task_control import SafeStop, checkpoint
-from workbuddy_identity import parse_identity_assessment, explicit_unknown_name_rule
+from workbuddy_identity import parse_identity_assessment, explicit_unknown_name_rule, split_identity_assessment
 from workbuddy_sources import split_sources, source_index, bind_identity, resolve_source, canonical_url
 
 
 def raw_assessment(basis: str) -> dict[str, Any]:
-    first = str(basis or "").strip().splitlines()
-    if not first or not first[0].startswith("身份核验："):
-        return {}
-    try:
-        result = json.loads(first[0].removeprefix("身份核验：").strip())
-    except ValueError:
-        return {}
-    return result if isinstance(result, dict) else {}
+    parsed = split_identity_assessment(str(basis or ""))
+    return parsed[0] if parsed else {}
 
 
 def evidence_issue(basis: str, local: dict[str, Any] | None = None, *,
@@ -168,37 +162,80 @@ def _read(bridge: Any, state: dict[str, Any], name: str, digest: str) -> Any:
     return json.loads(payload)
 
 
+def original_model_checkpoint(bridge: Any, state: dict[str, Any]) -> tuple[list[dict[str, str]], list[dict[str, Any]]] | None:
+    if state.get("evidence_model_initial_sha256"):
+        data = _read(bridge, state, "evidence_model_initial.json", state["evidence_model_initial_sha256"])
+        return data["judgments"], data["web_trace"]
+    return None
+
+
+def repair_model_judgments(bridge: Any, state: dict[str, Any]) -> list[dict[str, str]]:
+    digest = (state.get("evidence_repair") or {}).get("raw_result_sha256")
+    return _read(bridge, state, "evidence_repair_raw.json", digest)["judgments"] if digest else []
+
+
 def initial_checkpoint(bridge: Any, state: dict[str, Any]) -> tuple[list[dict[str, str]], list[dict[str, Any]]] | None:
     repair = state.get("evidence_repair") or {}
     if not repair.get("initial_sha256"):
-        if state.get("evidence_model_initial_sha256"):
-            data = _read(bridge, state, "evidence_model_initial.json", state["evidence_model_initial_sha256"])
-            return data["judgments"], data["web_trace"]
-        return None
+        return original_model_checkpoint(bridge, state)
     data = _read(bridge, state, "evidence_initial.json", repair["initial_sha256"])
     return data["judgments"], data["web_trace"]
 
 
+def repair_input_basis(basis: str) -> str:
+    """Remove one stray empty token only in an otherwise plain input-only header."""
+    header, sep, tail = basis.partition("\n")
+    token = '"source_url":"","","searched":false'
+    if not header.startswith("身份核验：") or header.count(token) != 1:
+        return basis
+    fixed = header.replace(token, '"source_url":"","searched":false')
+    parsed = parse_identity_assessment(fixed) or {}
+    if (parsed.get("status") != "input_only" or parsed.get("source_url") != ""
+            or len(json.loads(fixed.removeprefix("身份核验："), object_pairs_hook=list)) != len(parsed)
+            or parsed.get("searched") is not False or parsed.get("verified_name") or parsed.get("verified_cas")
+            or set(parsed) - {"status", "reason", "source_url", "searched", "verification_basis",
+                              "verified_name", "verified_cas"}):
+        return basis
+    return fixed + sep + tail
+
+
 def bind_rows(bridge: Any, state: dict[str, Any], rows: list[dict], trace: list[dict]) -> list[dict]:
-    from workbuddy_identity import verified_local_identity
+    from workbuddy_identity import batch_identity_lookup
+    lookup = None
     index = source_index(trace)
     items = {i["key"]:i for i in state["items"]}
     result = []
     for row in rows:
-        original = raw_assessment(row["判断依据"])
+        parsed = split_identity_assessment(row["判断依据"])
+        original = parsed[0] if parsed else {}
+        first_line = split_identity_assessment(row["判断依据"].split("\n", 1)[0]) if parsed else None
+        if parsed and (not first_line or first_line[1]):
+            # Keep the verbatim reply in the evidence checkpoint and use the
+            # compact header expected by downstream explanation handling.
+            row = dict(row, 判断依据="身份核验：" + json.dumps(original, ensure_ascii=False) + "\n" + parsed[1])
+        if not original:
+            fixed = repair_input_basis(row["判断依据"])
+            if fixed != row["判断依据"]:
+                # The immutable evidence checkpoint retains the verbatim reply.
+                bridge.audit.info(json.dumps({"event": "identity_json_empty_token_removed",
+                    "batch_id": state["batch_id"], "record_id": row["记录ID"]}, ensure_ascii=False))
+                row = dict(row, 判断依据=fixed)
+                original = raw_assessment(fixed)
         if not original or original.get("status") == "unavailable" or row["物化特性类别"] == "未知类":
             result.append(row)
             continue
         item = items[row["记录ID"]]
         local = item.get("identity_evidence")
         if not local and hasattr(bridge,"root_dir") and hasattr(bridge,"settings"):
-            local = verified_local_identity(bridge.root_dir,bridge.settings,item["input"])
+            if lookup is None:
+                lookup = batch_identity_lookup(bridge.root_dir, bridge.settings)
+            local = lookup(item["input"])
             if local: item["identity_evidence"] = local
         bound, why = bind_identity(original,item["input"],local,index)
         if bound != original:
             updated = dict(row)
-            tail = row["判断依据"].split("\n",1)
-            updated["判断依据"] = "身份核验："+json.dumps(bound,ensure_ascii=False)+"\n"+(tail[1] if len(tail)>1 else "")
+            _, explanation = split_identity_assessment(row["判断依据"])
+            updated["判断依据"] = "身份核验："+json.dumps(bound,ensure_ascii=False)+"\n"+explanation
             bound_ref = bound.get("source_id", "") or ",".join(
                 str(c.get("source_id") or "") for c in (bound.get("components") or []) if isinstance(c, dict)
             )
@@ -227,7 +264,7 @@ def record_unverified_judgments(bridge: Any, state: dict[str, Any], judgments: l
         bridge.save(state)
     _store(bridge, state, "evidence_web_initial.json", trace)
     _store(bridge, state, "source_records.json", source_index(trace))
-    note = ("模型按需检索，程序未追加联网核验。" if state.get("model_solution_judgment")
+    note = ("模型按需检索。" if state.get("model_solution_judgment")
             else "本批暂停查询核验，未经查询的模型结论不代表已核验身份。")
     return [dict(row, 判断依据=row["判断依据"] + "\n" + note)
             for row in bind_rows(bridge, state, judgments, trace)]
@@ -235,7 +272,7 @@ def record_unverified_judgments(bridge: Any, state: dict[str, Any], judgments: l
 
 def complete_evidence(bridge: Any, state: dict[str, Any], judgments: list[dict[str, str]],
                       trace: list[dict[str, Any]], query: Callable[[dict[str, Any], str], tuple], *,
-                      enabled: bool = True) -> tuple[list[dict[str, str]], dict[str, Any]]:
+                      enabled: bool = True, targeted: bool = False) -> tuple[list[dict[str, str]], dict[str, Any]]:
     prior = state.get("evidence_repair") or {}
     if prior.get("result_sha256"):
         return _read(bridge, state, "evidence_completed.json", prior["result_sha256"]), {"evidence_repair_count": 1, "recovered": True}
@@ -263,8 +300,8 @@ def complete_evidence(bridge: Any, state: dict[str, Any], judgments: list[dict[s
             updated.append(row)
         return updated
 
-    judgments = apply_name_rules(judgments)
-    judgments = bind_rows(bridge,state,judgments,trace)
+    if not targeted:
+        judgments = bind_rows(bridge, state, apply_name_rules(judgments), trace)
     receipts = source_index(trace)
     _store(bridge,state,"source_records.json",receipts)
     # A service failure is not an unknown substance; do not spend another query
@@ -290,10 +327,26 @@ def complete_evidence(bridge: Any, state: dict[str, Any], judgments: list[dict[s
                 and assessment.get("source_ref") not in {"input.desc", "local_identity"}
                 and not items[row["记录ID"]].get("identity_evidence") and not traced):
             needed[row["记录ID"]] = _untraced_issue(trace, assessment)
+    if targeted:
+        from workbuddy_decision import classify, missing_prior_exposure
+        needed = {}
+        if name_rule_engine is not None and not state.get("rule_decisions_sha256"):
+            for row in judgments:
+                key = row["记录ID"]
+                _, entry = classify(name_rule_engine, items[key], row, trace, bridge.settings,
+                                    source_records=receipts, require_query_verification=False)
+                if (entry["decision_origin"] in {"rule_engine", "llm_fallback"} and missing_prior_exposure(
+                        bridge, items[key], "\n".join(f["quote"] for f in entry["accepted_facts"]))):
+                    needed[key] = "prior_exposure_unresolved"
+                elif entry.get("identity_verified") and (entry["decision_origin"] in {
+                        "rule_engine_review", "higher_model_hazard_without_rule_proof"}
+                        or entry["decision_origin"] == "rejudgment_missing_proof"
+                        and row["物化特性类别"] not in {"未知类", "需人工复核"}):
+                    needed[key] = entry["decision_origin"]
     if prior:
         for key in prior.get("target_keys", []):
             needed.setdefault(key, "repair_interrupted")
-    else:
+    elif not targeted:
         for key, item in items.items():
             decision = (item.get("aqueous_plan") or {}).get("decision") or {}
             if decision.get("final_category") and not decision.get("need_manual_review", True):
@@ -330,6 +383,7 @@ def complete_evidence(bridge: Any, state: dict[str, Any], judgments: list[dict[s
         groups.setdefault(group, []).append(short_ids[item["key"]])
     extra = (
         "【一次证据补全与重新判定】原结果缺少实际身份/分类依据；不要重复原结论。"
+        "核实更高优先级危险性证据。毒性资料须原文给出途径、单位、试验时长及吸入相态，区间不得择取端点。"
         "先复用本批已核验本地身份或下方实际网页工具结果，已有有效证据不再查询。"
         "否则有效CAS优先按CAS查询，无可用CAS时按原名、标准名、别名或纠错候选查询。"
         "同一查询键只查一次供组内共享证据，但每条按自己的浓度/配方独立重新判定，不复制类别。"
@@ -374,6 +428,19 @@ def complete_evidence(bridge: Any, state: dict[str, Any], judgments: list[dict[s
                     and assessment.get("source_ref") not in {"input.desc", "local_identity"}
                     and not items[key].get("identity_evidence") and not traced):
                 issue = _untraced_issue([*trace, *new_trace], assessment)
+            if targeted and not issue:
+                from category_mapper import to_erp_property
+                initial = raw_assessment(previous[key]["判断依据"])
+                old_cas = initial.get("verified_cas")
+                resolved, entry = classify(name_rule_engine, items[key], row, [*trace, *new_trace],
+                                           bridge.settings, source_records=all_receipts,
+                                           require_query_verification=False)
+                original = to_erp_property(previous[key]["物化特性类别"], bridge.settings)
+                if (not original or entry["decision_origin"] != "rule_engine"
+                        or not entry.get("identity_verified")
+                        or (old_cas and assessment.get("verified_cas") != old_cas)
+                        or to_erp_property(resolved["物化特性类别"], bridge.settings) != original):
+                    issue = "补查未能在相同身份下用本地规则证实原建议"
             if issue:
                 corrected_by_key[key] = _failure(row, issue, f"一轮补全后仍未形成合格核验依据：{issue}。{assessment.get('reason', '')}")
         completed = [corrected_by_key.get(row["记录ID"], row) for row in judgments]

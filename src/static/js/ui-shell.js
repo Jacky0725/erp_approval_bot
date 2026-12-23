@@ -30,14 +30,14 @@
 
   function currentRenderedScheme() {
     const meta = document.querySelector('meta[name="color-scheme"]');
-    const content = meta?.getAttribute("content") || "light dark";
+    const content = meta?.getAttribute("content") || "dark";
     if (content === "dark" || content === "light") return content;
     return systemPrefersDark() ? "dark" : "light";
   }
 
   function applySchemeMeta(scheme) {
     const meta = document.querySelector('meta[name="color-scheme"]');
-    if (meta) meta.setAttribute("content", scheme || "light dark");
+    if (meta) meta.setAttribute("content", scheme || "dark");
   }
 
   function initThemeToggle() {
@@ -46,19 +46,11 @@
 
     btn.addEventListener("click", () => {
       const target = currentRenderedScheme() === "dark" ? "light" : "dark";
-      const system = systemPrefersDark() ? "dark" : "light";
       try {
-        if (target === system) {
-          localStorage.removeItem(THEME_STORAGE_KEY);
-          applySchemeMeta("light dark");
-        } else {
-          localStorage.setItem(THEME_STORAGE_KEY, target);
-          applySchemeMeta(target);
-        }
-      } catch (_) {
-        applySchemeMeta(target);
-      }
-      window.uiToast?.(target === "dark" ? "已切换为深色值守模式" : "已切换为浅色日间模式", {
+        localStorage.setItem(THEME_STORAGE_KEY, target);
+      } catch (_) {}
+      applySchemeMeta(target);
+      window.uiToast?.(target === "dark" ? "已切换为深色精密驾驶舱" : "已切换为浅色晨光白瓷", {
         tone: "info",
         duration: 2200,
       });
@@ -66,7 +58,7 @@
 
     window.addEventListener("storage", (event) => {
       if (event.key !== THEME_STORAGE_KEY) return;
-      const next = event.newValue === "light" || event.newValue === "dark" ? event.newValue : "light dark";
+      const next = event.newValue === "light" || event.newValue === "dark" ? event.newValue : "dark";
       applySchemeMeta(next);
     });
   }
@@ -316,6 +308,20 @@
     const sections = Array.from(document.querySelectorAll("[data-settings-group]"));
     if (!tabButtons.length || !sections.length) return;
 
+    const tabDescriptions = {
+      connection: "ERP 登录凭据、WorkBuddy 无头/桌面引擎与主判定大模型配置",
+      policy: "默认写入模式、AUTO_PASS 安全门、第二意见与定时审批策略",
+      integration: "钉钉 Stream 群机器人联动与坚果云 WebDAV 试剂记忆库同步",
+      maintenance: "日志归档保留期、程序在线更新、存储基准测试与加密配置迁移",
+    };
+    const descEl = document.getElementById("settingsActiveTabDesc");
+    const validTabs = new Set(tabButtons.map((btn) => btn.dataset.settingsTab));
+
+    function tabFromHash() {
+      const candidate = window.location.hash.replace(/^#tab-/, "");
+      return validTabs.has(candidate) ? candidate : "";
+    }
+
     function activateTab(tabId) {
       tabButtons.forEach((btn) => {
         btn.setAttribute("aria-selected", btn.dataset.settingsTab === tabId ? "true" : "false");
@@ -323,13 +329,21 @@
       sections.forEach((sec) => {
         sec.dataset.tabHidden = sec.dataset.settingsGroup === tabId ? "false" : "true";
       });
+      if (descEl && tabDescriptions[tabId]) {
+        descEl.textContent = tabDescriptions[tabId];
+      }
     }
 
     tabButtons.forEach((btn) => {
       btn.addEventListener("click", () => activateTab(btn.dataset.settingsTab));
     });
 
-    activateTab(tabButtons[0].dataset.settingsTab);
+    window.addEventListener("hashchange", () => {
+      const next = tabFromHash();
+      if (next) activateTab(next);
+    });
+
+    activateTab(tabFromHash() || tabButtons[0].dataset.settingsTab);
   }
 
   /* ----------------------------------------------------------------------

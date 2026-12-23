@@ -83,6 +83,7 @@ class TaskControl:
                 if row[2] != rules_digest(self.root, settings):
                     raise ValueError("规则、执行配置或 ERP 环境已变化，禁止直接恢复旧任务；请先人工核对。")
                 details = json.loads(row[1])
+                details.pop("readonly_results", None)
                 if details.get("erp_recovery_digest") and details["erp_recovery_digest"] != erp_recovery_digest(settings):
                     raise ValueError("ERP 账号或接口配置已变化，禁止直接恢复旧任务；请先人工核对。")
                 details.pop("automatic_recovery_blocked", None)

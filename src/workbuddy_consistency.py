@@ -20,6 +20,16 @@ def reagent_group_key(record: dict[str, Any]) -> tuple[str, ...] | None:
     return number, name, value("CAS号", "cas_code"), value("type"), value("desc"), formulation_spec(record)
 
 
+def classification_key(record: dict[str, Any]) -> tuple[str, ...] | None:
+    """Share identical classification inputs, never ERP keys or saved decisions."""
+    key = reagent_group_key(record)
+    if not key:
+        return None
+    # Descriptions can contain product identifiers. Never collapse labels,
+    # formulations or unknowns on the strength of a shared CAS alone.
+    return key[1:]
+
+
 def conflicting_groups(records: list[tuple[dict[str, Any], str]]) -> set[tuple[str, ...]]:
     groups: dict[tuple[str, ...], set[str]] = {}
     for record, category in records:

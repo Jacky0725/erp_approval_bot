@@ -13,14 +13,27 @@ def assessment(status="verified", searched=True, source_url="https://example.tes
                                        source_url=source_url, **extra), ensure_ascii=False) + "\n按本批规则判定。"
 
 
-def test_optional_query_verification_accepts_unverified_category_without_claiming_identity():
+@pytest.mark.parametrize("searched", [False, True])
+def test_optional_query_verification_accepts_unverified_category_without_claiming_identity(searched):
     record = {"试剂名称": "乙醇"}
-    basis = assessment("input_only", False, "", verification_basis="model_knowledge")
+    basis = assessment("input_only", searched, "", verification_basis="model_knowledge")
     assert identity_result_issue(record, "普通类", basis)
     assert not identity_result_issue(record, "普通类", basis, require_query_verification=False)
     for rejected in (assessment("unavailable", False, ""), assessment("ambiguous", False, ""),
                      assessment("input_only", False, "", verification_basis="model_knowledge", verified_cas="64-17-5")):
         assert identity_result_issue(record, "普通类", rejected, require_query_verification=False)
+
+
+@pytest.mark.parametrize(("indent", "separator"), [(2, "\n"), (None, " ")])
+def test_identity_json_layout_preserves_explanation_and_cas_validation(indent, separator):
+    from workbuddy_evidence import raw_assessment
+
+    fields = dict(status="verified", reason="已核对", searched=True,
+                  source_url="https://example.test/sds", verified_cas="67-56-1")
+    basis = "身份核验：" + json.dumps(fields, ensure_ascii=False, indent=indent) + separator + "按本批规则判定。"
+    assert parse_identity_assessment(basis) == raw_assessment(basis) == fields
+    assert not identity_result_issue({"试剂名称": "甲醇", "CAS号": "67-56-1"}, "易燃类", basis)
+    assert "CAS不一致" in identity_result_issue({"试剂名称": "乙醇", "CAS号": "64-17-5"}, "易燃类", basis)
 
 
 @pytest.mark.parametrize("name", ["三甲沙林", "Trioxsalen", "4,5′,8-三甲基补骨脂素"])
@@ -72,6 +85,14 @@ def test_invalid_structured_assessment_is_blocked(basis):
     assert identity_result_issue({"试剂名称": "EB"}, "普通类", basis)
 
 
+def test_formulation_unknown_must_explain_incomplete_identity():
+    record = {"试剂名称": "某复配试剂盒"}
+    assert identity_result_issue(record, "未知类", assessment())
+    assert not identity_result_issue(record, "未知类", assessment(composition_status="unknown"))
+    unavailable = assessment(composition_status="unknown").replace("已核对可信来源", "查询失败")
+    assert identity_result_issue(record, "未知类", unavailable)
+
+
 def test_confirmed_product_with_unknown_composition_retains_unknown_path():
     assert identity_result_issue({"试剂名称": "商品A"}, "未知类", assessment(composition_status="unknown")) == ""
 
@@ -86,7 +107,8 @@ def test_explicit_unknown_name_is_a_local_decision_without_web_identity(name, se
 
 def test_explicit_unknown_rule_and_missing_evidence_are_distinct():
     from workbuddy_identity import explicit_unknown_name_rule
-    assert explicit_unknown_name_rule({"试剂名称": "未知氨基酸"})
+    assert not explicit_unknown_name_rule({"试剂名称": "未知氨基酸"})
+    assert explicit_unknown_name_rule({"试剂名称": "未知物质（疑似氨基酸）"})
     assert identity_result_issue({"试剂名称": "乙醇"}, "未知类",
                                  assessment("input_only", False, source_url="")) == ""
     assert identity_result_issue({"试剂名称": "未知粉末"}, "未知类", "身份核验：{bad json")

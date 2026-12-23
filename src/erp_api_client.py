@@ -968,6 +968,17 @@ class ErpApiClient:
             if fresh_record is None:
                 return ApiWriteResult(True, False, False, "ERP API could not read the target line before writing.", False, record_id)
             normalized_fresh = self.normalize_record(fresh_record)
+            if "_expected_property" in identity:
+                previous_id, previous_name = self._odoo_property_identity(fresh_record)
+                if (str(fresh_record.get("id")) != str(record_id)
+                        or self._text(fresh_record.get("name")) != identity.get("试剂名称")
+                        or self._text(fresh_record.get("cas_code") or "") != identity.get("CAS号")
+                        or self._text(fresh_record.get("sequence")) != identity.get("序号")
+                        or not fresh_record.get("reagent_list_id")):
+                    return ApiWriteResult(False, False, False, "ERP correction identity changed.", False, record_id)
+                if (not previous_id or previous_name != identity["_expected_property"]
+                        or previous_id != identity.get("_expected_property_id")):
+                    return ApiWriteResult(False, False, False, "ERP original property changed.", False, record_id)
             if not self.identity_matches_record(identity, normalized_fresh):
                 return ApiWriteResult(True, False, False, "ERP API write blocked because fresh line identity changed.", False, record_id)
             if self.include_workbuddy_formulation:

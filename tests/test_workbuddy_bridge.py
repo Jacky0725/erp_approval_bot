@@ -29,6 +29,21 @@ def records(count=2):
     return [{"清单号": "SJ001", "_erp_record_id": str(i), "_erp_parent_state": "wait", "试剂名称": f"样品{i}", "CAS号": "", "序号": str(i), "物化特性": "-"} for i in range(1, count + 1)]
 
 
+def test_category_conflict_requires_explicit_request_under_a_new_rule_version(bridge):
+    state = bridge.prepare(records(1))
+    state["status"] = "review_pending"
+    item = state["items"][0]
+    item.update(status="review", error_code="REJUDGMENT_CATEGORY_CONFLICT")
+    bridge.save(state)
+    with pytest.raises(ValueError, match="同版规则"):
+        bridge.request_review_rejudgment(state["batch_id"], [item["key"]], "复核")
+    bridge.rules_path().write_bytes(b"updated rule snapshot")
+    assert bridge.prepare(records(1)) is None
+    bridge.request_review_rejudgment(state["batch_id"], [item["key"]], "按新版规则复核")
+    new = bridge.prepare(records(1))
+    assert new["items"][0]["rejudges"][0]["batch_id"] == state["batch_id"]
+
+
 def results(bridge, state, category="普通类"):
     rows = [{"批次ID": state["batch_id"], "记录ID": i["key"], "试剂名称": i["input"]["试剂名称"], "物化特性类别": category, "判断依据": "依据本批规则"} for i in state["items"]]
     pd.DataFrame(rows, columns=RESULT_COLUMNS).to_excel(bridge.batch_path(state) / "result.xlsx", index=False)
@@ -55,8 +70,10 @@ class Client:
         return SimpleNamespace(saved=True, verified=True, detail="saved and verified")
 
 
+@pytest.mark.parametrize("basis", ["model_knowledge", "erp_input+model_knowledge", "model_knowledge+erp_input"])
 @pytest.mark.parametrize("mode,allow_write", [("headless", True), ("desktop", False)])
-def test_query_verification_switch_only_applies_to_new_headless_batches(bridge, mode, allow_write):
+@pytest.mark.parametrize("searched", [False, True])
+def test_query_verification_switch_only_applies_to_new_headless_batches(bridge, mode, allow_write, basis, searched):
     bridge.config["headless"] = {"require_query_verification": False}
     source = records(1)
     state = bridge.prepare(source)
@@ -64,12 +81,41 @@ def test_query_verification_switch_only_applies_to_new_headless_batches(bridge, 
     state["dispatch_mode"] = mode
     rows = results(bridge, state)
     rows[0]["判断依据"] = "身份核验：" + json.dumps({"status": "input_only", "reason": "仅依据模型知识",
-        "searched": False, "source_url": "", "verification_basis": "model_knowledge"}, ensure_ascii=False)
+        "searched": searched, "source_url": "", "verification_basis": basis}, ensure_ascii=False)
     pd.DataFrame(rows, columns=RESULT_COLUMNS).to_excel(bridge.batch_path(state) / "result.xlsx", index=False)
     client = Client(source)
     bridge.process(state, client, ReagentMemory(bridge.root_dir), dry_run=False)
     assert client.writes == (["1"] if allow_write else [])
     assert state["items"][0]["status"] == ("saved" if allow_write else "review")
+
+
+@pytest.mark.parametrize("extra", [
+    {"source_url": "https://example.org/ref"}, {"verified_name": "样品"},
+    {"verified_cas": "64-17-5"}, {"source_ref": "local_identity"},
+    {"verification_basis": "erp_input+insufficient"},
+    {"status": "verified", "source_url": "https://example.org/ref"},
+])
+def test_combined_input_basis_cannot_claim_verification(extra):
+    from workbuddy_identity import identity_result_issue
+    assessment = {"status": "input_only", "reason": "仅按输入和模型知识判定", "searched": False,
+                  "source_url": "", "verification_basis": "erp_input+model_knowledge", **extra}
+    assert identity_result_issue(records(1)[0], "普通类", "身份核验：" + json.dumps(assessment),
+                                 require_query_verification=False)
+
+
+@pytest.mark.parametrize("peer, conflict", [("刺激性", True), ("普通类", False)])
+def test_preview_peer_category_matches_write_guard(bridge, capsys, peer, conflict):
+    source = records(1)
+    source[0]["_workbuddy_existing_peer_category"] = peer
+    state = bridge.prepare(source)
+    results(bridge, state)
+    bridge.process(state, None, None, dry_run=True)
+    assert ("冲突未解除则不写 ERP" in capsys.readouterr().out) == conflict
+    client = Client(source + [{**source[0], "_erp_record_id": "2", "序号": "2", "物化特性": peer}])
+    bridge.process(state, client, ReagentMemory(bridge.root_dir), dry_run=False)
+    assert client.writes == ([] if conflict else ["1"])
+    if conflict:
+        assert state["items"][0]["error_code"] == "DUPLICATE_CATEGORY_CONFLICT"
 
 
 def test_prepare_limit_resume_and_duplicate_names(bridge):
@@ -80,6 +126,149 @@ def test_prepare_limit_resume_and_duplicate_names(bridge):
     assert state["items"][0]["key"] != state["items"][1]["key"]
     assert bridge.prepare(source)["batch_id"] == state["batch_id"]
     assert (bridge.batch_path(state) / "rules.xlsx").read_bytes() == b"rule snapshot"
+
+
+@pytest.mark.parametrize("library", [True, False])
+def test_manual_choices_scoped_and_not_repeatable(bridge, monkeypatch, library):
+    from workbuddy_manual import choices, save_choices
+    from unittest.mock import Mock
+    source = records(2)
+    state = bridge.prepare(source)
+    results(bridge, state, "需人工复核")
+    client = Client(source)
+    bridge.process(state, client, ReagentMemory(bridge.root_dir), dry_run=False)
+    client.verify_physicochemical_property = Mock(return_value=True)
+    client.generate_reagent_library_by_id = Mock(return_value={"status": "created_verified"})
+    monkeypatch.setattr("workbuddy_manual.reconcile", Mock())
+    row = dict(batch=state["batch_id"], key=state["items"][0]["key"], category="普通类")
+    with pytest.raises(ValueError):
+        choices(bridge, [row, row])
+    with pytest.raises(ValueError):
+        choices(bridge, [{**row, "category": "无效类别"}])
+    client.records[0]["物化特性"] = "刺激性"
+    save_choices(bridge, client, [row], library)
+    assert not client.writes
+    assert not client.generate_reagent_library_by_id.called
+    client.records[0]["物化特性"] = "-"
+    save_choices(bridge, client, [row], library)
+    assert client.writes == ["1"]
+    assert client.generate_reagent_library_by_id.call_count == int(library)
+    with pytest.raises(ValueError):
+        save_choices(bridge, client, [row], library)
+    assert client.writes == ["1"]
+
+
+def test_manual_save_skips_existing_category_and_continues_other_rows(bridge):
+    from workbuddy_manual import save_choices
+
+    source = records(2)
+    state = bridge.prepare(source)
+    results(bridge, state, "需人工复核")
+    bridge.process(state, Client(source), ReagentMemory(bridge.root_dir), dry_run=False)
+    client = Client(source)
+    client.verify_physicochemical_property = lambda *_: True
+    client.records[0]["物化特性"] = "普通类"
+    rows = [dict(batch=state["batch_id"], key=i["key"], category="刺激性") for i in state["items"]]
+    save_choices(bridge, client, rows, False)
+    assert client.writes == ["2"]
+    assert client.records[0]["物化特性"] == "普通类"
+    assert client.records[1]["物化特性"] == "刺激性"
+
+
+def test_manual_web_ticket_binds_library_and_selection(bridge, local_web_client, monkeypatch):
+    import web_app
+    from unittest.mock import Mock
+    source = records(1)
+    state = bridge.prepare(source)
+    results(bridge, state, "需人工复核")
+    bridge.process(state, Client(source), ReagentMemory(bridge.root_dir), dry_run=False)
+    monkeypatch.setattr(web_app, "ROOT_DIR", bridge.root_dir)
+    settings = {"app": {"dry_run": True}, "workbuddy": {**bridge.config, "write_enabled": True}}
+    monkeypatch.setattr(web_app, "load_settings", lambda: settings)
+    monkeypatch.setenv("APP_DRY_RUN", "false")
+    manager = Mock(running=False)
+    manager.start.return_value = {"started": True}
+    monkeypatch.setattr(web_app, "manager", manager)
+    path = "/api/workbuddy/manual"
+    row = dict(batch=state["batch_id"], key=state["items"][0]["key"], category="普通类")
+    payload = {"rows": [row], "library": False}
+    post = local_web_client.post
+    assert post(path + "/prepare", json=payload).status_code == 403
+    settings["app"]["dry_run"] = False
+    ticket = post(path + "/prepare", json=payload).json()["ticket"]
+    assert post(path, json={**payload, "ticket": ticket, "library": True}).status_code == 403
+    payload["ticket"] = post(path + "/prepare", json=payload).json()["ticket"]
+    assert post(path, json=payload).status_code == 200
+    assert post(path, json=payload).status_code == 403
+    manager.start.assert_called_once()
+    assert manager.start.call_args.args[1]["AUTO_PASS"] == "false"
+
+
+def test_manual_refresh_is_read_only_and_keeps_only_confirmed_pending(bridge, monkeypatch, local_web_client):
+    import web_app
+    import workbuddy_manual
+    from browser_bot import BrowserBot
+    from unittest.mock import Mock
+    source = records(6)
+    state = bridge.prepare(source)
+    results(bridge, state, "需人工复核")
+    bridge.process(state, Client(source), ReagentMemory(bridge.root_dir), dry_run=False)
+    path = bridge.batch_path(state)
+    original = (path / "state.json").read_bytes()
+    monkeypatch.setattr(web_app, "ROOT_DIR", bridge.root_dir)
+    monkeypatch.setattr(web_app, "load_settings", lambda: {})
+    monkeypatch.setattr(web_app, "manager", SimpleNamespace(running=True))
+    monkeypatch.setattr(BrowserBot, "run_after_login_capture", lambda self, png, html, callback: callback(None))
+    statuses = [{"status": "list_approved"}, {"status": "erp_classified"},
+                {"status": "identity_changed", "parent_state": "yes", "same_list": True},
+                {"status": "query_error"}, {"status": "pending"},
+                {"status": "identity_changed", "parent_state": "yes", "same_list": False}]
+    observe = Mock(return_value={i["key"]: status for i, status in zip(state["items"], statuses)})
+    monkeypatch.setattr(workbuddy_manual, "observe", observe)
+    url = "/api/workbuddy/manual"
+    initial = local_web_client.get(url).json()
+    assert not initial["rows"] and len(initial["unchecked"]) == 6
+    observe.assert_not_called()
+    data = local_web_client.post(url + "/refresh").json()
+    assert data["running"] and data["checked"] == 6
+    assert [r["seq"] for r in data["rows"]] == ["5"]
+    assert [r["seq"] for r in data["unchecked"]] == ["4", "6"]
+    observe.assert_called_once()
+    assert not (path / "erp_reconciliation.json").exists()
+    assert (path / "state.json").read_bytes() == original
+    assert local_web_client.post(url + "/prepare", json={"library": False, "rows": []}).status_code == 409
+    observe.side_effect = RuntimeError("test")
+    assert local_web_client.post(url + "/refresh").status_code == 503
+    assert local_web_client.get(url).json()["rows"] == data["rows"]
+    bridge.request_review_rejudgment(state["batch_id"], [state["items"][4]["key"]], "核对资料")
+    queued = local_web_client.get(url).json()
+    assert queued["queued"] == 1 and not queued["rows"]
+
+
+def test_manual_unknown_write_blocks_retry(bridge):
+    from workbuddy_manual import save_choices
+    source = records(1)
+    state = bridge.prepare(source)
+    results(bridge, state, "需人工复核")
+    client = Client(source)
+    bridge.process(state, client, ReagentMemory(bridge.root_dir), dry_run=False)
+    client.unknown = True
+    row = dict(batch=state["batch_id"], key=state["items"][0]["key"], category="普通类")
+    with pytest.raises(TimeoutError):
+        save_choices(bridge, client, [row], False)
+    with pytest.raises(ValueError):
+        save_choices(bridge, client, [row], False)
+    assert client.writes == ["1"]
+
+
+def test_web_batch_default_respects_accepted_sizes(monkeypatch):
+    import web_app
+    cfg = dict(batch_size=50, fixed_result_writer=True, accepted_batch_sizes=[20, 30, 50])
+    monkeypatch.setattr(web_app, "load_settings", lambda: {"workbuddy": cfg})
+    assert web_app.workbuddy_run_size({"action": "workbuddy_loop"}) == {
+        "WORKBUDDY_BATCH_SIZE": "50", "WORKBUDDY_RESULT_TIMEOUT_SECONDS": "1500"}
+    cfg["accepted_batch_sizes"] = [20, 30]
+    assert web_app.workbuddy_run_size({"action": "workbuddy_loop"})["WORKBUDDY_BATCH_SIZE"] == "20"
 
 
 def test_prepare_stops_reading_after_twenty_records(bridge):
@@ -803,6 +992,32 @@ def test_larger_batch_rejects_foreign_extra_row_before_any_write(bridge):
     client=Client(records(30))
     with pytest.raises(ValueError):bridge.process(state,client,ReagentMemory(bridge.root_dir),dry_run=False)
     assert not client.writes
+
+
+def test_changed_rejudgment_holds_only_conflicting_row(bridge):
+    import hashlib
+    source = records(2)
+    old = bridge.prepare(source)
+    memory = ReagentMemory(bridge.root_dir)
+    results(bridge, old, "需人工复核")
+    bridge.process(old, Client(source), memory, dry_run=False)
+    keys = [i["key"] for i in old["items"]]
+    payload = json.dumps({"model_rows": [{"记录ID": key, "物化特性类别": category}
+                                        for key, category in zip(keys, ["常规酸", "普通类"])]}).encode()
+    (bridge.batch_path(old) / "rule_decisions.json").write_bytes(payload)
+    old["rule_decisions_sha256"] = hashlib.sha256(payload).hexdigest()
+    bridge.save(old)
+    bridge.request_review_rejudgment(old["batch_id"], keys, "复核分类")
+    updated = bridge.prepare(source)
+    results(bridge, updated, "普通类")
+    client = Client(source)
+    bridge.process(updated, client, memory, dry_run=False)
+    assert client.writes == ["2"]
+    assert updated["items"][0]["status"] == "review"
+    assert "原模型建议" in updated["items"][0]["detail"]
+    assert updated["status"] == "review_pending"
+    with pytest.raises(ValueError):
+        bridge.request_review_rejudgment(updated["batch_id"], keys[:1], "重复复判")
 
 
 def test_explicit_rejudgment_of_unchanged_review_is_once_and_preserves_old_state(bridge):

@@ -32,6 +32,36 @@ from web_app import artifact_path_for_download, run_options, web_ui_restart_comm
 
 
 class WorkflowSummaryTest(unittest.TestCase):
+    def test_cockpit_includes_today_and_previous_fourteen_calendar_days(self):
+        import sqlite3
+        from datetime import datetime
+        from web_runner import cockpit_metrics_summary
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "memory.sqlite"
+            conn = sqlite3.connect(db)
+            try:
+                conn.execute("""CREATE TABLE reagent_memory (
+                    updated_at TEXT, last_used_at TEXT, need_manual_review INTEGER, final_category TEXT,
+                    reusable INTEGER, conflict INTEGER, manual_verified INTEGER, use_count INTEGER)""")
+                conn.executemany("INSERT INTO reagent_memory VALUES (?, '', ?, '', 0, 0, 0, 0)",
+                                 [("2025-12-23", 0), ("2025-12-24", 0), ("2026-01-07", 1), ("2026-01-08", 1)])
+                conn.commit()
+            finally:
+                conn.close()
+            with (patch("web_runner.datetime") as clock, patch("web_runner.ReagentMemory.from_settings") as memory,
+                  patch("web_runner.manager.status", return_value={}), patch("web_runner.load_settings", return_value={})):
+                clock.now.return_value = datetime(2026, 1, 7)
+                memory.return_value.path = db
+                metrics = cockpit_metrics_summary(root)
+            days = metrics["trend_15d"]
+            self.assertEqual(len(days), 15)
+            self.assertEqual((days[0]["iso"], days[0]["approved"]), ("2025-12-24", 1))
+            self.assertEqual((days[-1]["iso"], days[-1]["review"]), ("2026-01-07", 1))
+            self.assertEqual(sum(day["approved"] + day["review"] for day in days), 2)
+            self.assertEqual(metrics["trend_7d"], days[-7:])
+
     def test_legacy_write_failure_row_is_exposed_as_write_verification(self) -> None:
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "review_queue.xlsx"

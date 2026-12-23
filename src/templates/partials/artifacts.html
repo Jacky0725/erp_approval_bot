@@ -1,22 +1,79 @@
-    <section class="lower-grid">
-      <section class="panel artifact-panel" id="artifacts">
-        <div class="panel-title utility-header artifact-header">
-          <div>
-            <h2>产物下载</h2>
-            <p id="artifactMeta">截图、HTML、Excel 与运行日志。</p>
-          </div>
-          <div class="artifact-tools">
-            <select id="artifactTypeFilter" aria-label="按产物类型筛选">
-              <option value="">全部类型</option>
-              {% for label in ['Excel / 数据', '截图', 'HTML 页面', '运行日志', '其他'] %}
-              <option>{{ label }}</option>
-              {% endfor %}
-            </select>
-            <button type="button" id="refreshArtifactButton">刷新产物</button>
-            <a class="ghost-link" href="/logs">查看日志</a>
-            <span id="artifactRefreshState" aria-live="polite"></span>
-          </div>
-        </div>
-        <div id="artifactList" class="artifact-list"></div>
-      </section>
+    <div class="triage-toolbar settings-toolbar" role="navigation" aria-label="运维与设置分段切换">
+      <div class="seg-tabs">
+        <a class="seg-tab" href="/settings#tab-connection">连接与模型</a>
+        <a class="seg-tab" href="/settings#tab-policy">审批与定时</a>
+        <a class="seg-tab" href="/settings#tab-integration">钉钉与云同步</a>
+        <a class="seg-tab" href="/settings#tab-maintenance">维护与迁移</a>
+        <a class="seg-tab active" href="/artifacts" aria-current="page">产物下载 <span class="seg-count" id="artifactTotalBadge">0</span></a>
+      </div>
+      <a class="ghost-link" href="/logs">查看运行日志</a>
+    </div>
+
+    <section class="artifact-kpi-grid" aria-label="产物分类概览">
+      <button type="button" class="panel artifact-kpi-tile active" data-artifact-kpi="">
+        <span class="artifact-kpi-label">全部运行产物</span>
+        <strong id="artifactCountAll">0</strong>
+        <span class="artifact-kpi-foot" id="artifactSizeAll">共 0 KB</span>
+      </button>
+      <button type="button" class="panel artifact-kpi-tile" data-artifact-kpi="Excel / 数据">
+        <span class="artifact-kpi-label">Excel / 数据报表</span>
+        <strong id="artifactCountExcel">0</strong>
+        <span class="artifact-kpi-foot">建议表、待办表与导出数据</span>
+      </button>
+      <button type="button" class="panel artifact-kpi-tile" data-artifact-kpi="截图">
+        <span class="artifact-kpi-label">页面现场截图</span>
+        <strong id="artifactCountImage">0</strong>
+        <span class="artifact-kpi-foot">支持页面内直接放大预览</span>
+      </button>
+      <button type="button" class="panel artifact-kpi-tile" data-artifact-kpi="HTML 页面">
+        <span class="artifact-kpi-label">HTML 快照与日志</span>
+        <strong id="artifactCountHtml">0</strong>
+        <span class="artifact-kpi-foot" id="artifactCountLogSub">含运行日志 0 份</span>
+      </button>
     </section>
+
+    <section class="panel artifact-panel" id="artifacts">
+      <div class="panel-title artifact-explorer-toolbar">
+        <div>
+          <h2>产物目录</h2>
+          <p id="artifactMeta">截图、HTML、Excel 与运行日志。</p>
+        </div>
+        <div class="artifact-tools">
+          <div class="suggestions-search-wrap">
+            <svg width="14" height="14" aria-hidden="true"><use href="#icon-search"/></svg>
+            <input id="artifactSearchInput" type="search" placeholder="搜索文件名或日期…" aria-label="搜索产物文件名">
+          </div>
+          <select id="artifactTypeFilter" aria-label="按产物类型筛选">
+            <option value="">全部类型</option>
+            {% for label in ['Excel / 数据', '截图', 'HTML 页面', '运行日志', '其他'] %}
+            <option>{{ label }}</option>
+            {% endfor %}
+          </select>
+          <div class="seg-tabs artifact-view-switch" role="group" aria-label="切换视图模式">
+            <button type="button" class="seg-tab active" id="artifactViewGrid" data-artifact-view="grid">网格卡片</button>
+            <button type="button" class="seg-tab" id="artifactViewList" data-artifact-view="list">紧凑列表</button>
+          </div>
+          <button type="button" id="refreshArtifactButton">刷新产物</button>
+          <span id="artifactRefreshState" aria-live="polite"></span>
+        </div>
+      </div>
+      <div id="artifactList" class="artifact-list"></div>
+    </section>
+
+    <dialog id="artifactPreviewDialog" class="cmd-dialog artifact-preview-dialog" aria-labelledby="artifactPreviewTitle">
+      <div class="artifact-preview-head">
+        <div>
+          <strong id="artifactPreviewTitle">截图预览</strong>
+          <span id="artifactPreviewMeta" class="field-note"></span>
+        </div>
+        <div class="button-row">
+          <a id="artifactPreviewDownload" class="btn-cta primary" href="#" download>下载原图</a>
+          <button type="button" id="artifactPreviewClose" class="icon-toggle-btn" aria-label="关闭预览">
+            <svg width="14" height="14" aria-hidden="true"><use href="#icon-close"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="artifact-preview-body">
+        <img id="artifactPreviewImg" alt="运行截图预览">
+      </div>
+    </dialog>

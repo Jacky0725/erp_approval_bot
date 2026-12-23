@@ -39,10 +39,20 @@
         </div>
       </div>
       <p id="memoryFeedback" class="memory-feedback" role="status" hidden></p>
-      <dialog id="memoryRecordDialog" aria-labelledby="memoryRecordTitle">
+      <dialog id="memoryRecordDialog" class="memory-record-dialog" aria-labelledby="memoryRecordTitle">
         <div class="detail-dialog-header">
-          <h2 id="memoryRecordTitle">编辑记忆记录</h2>
-          <button type="button" id="closeMemoryRecord" aria-label="关闭记录详情">关闭</button>
+          <div class="detail-dialog-title-group">
+            <span class="detail-dialog-icon" aria-hidden="true">
+              <svg width="16" height="16"><use href="#icon-memory"/></svg>
+            </span>
+            <div>
+              <h2 id="memoryRecordTitle">编辑记忆记录</h2>
+              <p class="detail-dialog-subtitle">修改试剂身份字段与判定备注，保存后同步更新知识库</p>
+            </div>
+          </div>
+          <button type="button" id="closeMemoryRecord" class="icon-toggle-btn detail-dialog-close" aria-label="关闭记录详情" title="关闭">
+            <svg width="16" height="16" aria-hidden="true"><use href="#icon-close"/></svg>
+          </button>
         </div>
         <div id="memoryDetailPanel" class="memory-detail-panel"></div>
       </dialog>

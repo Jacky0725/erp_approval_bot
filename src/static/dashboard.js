@@ -49,6 +49,156 @@
       return payload.ticket;
     }
 
+    let updateManualStatus;
+    if (document.querySelector("#wbManual #wbRejudge")) {
+      const el = id => document.getElementById(id);
+      const buttons = [el("wbSave"), el("wbLibrary")];
+      const details = el("wbManual"), message = el("wbMessage"), retry = el("wbRejudge");
+      let entries = [], busy = false, running = false, recovery = false, summaryText = "", loaded = false, writable = false;
+      updateManualStatus = status => {
+        const finished = running && !status.running;
+        running = !!status.running;
+        if (finished && !busy && !entries.some(e => e.box.checked)) loadManual();
+        else sync();
+      };
+      function sync() {
+        const checked = entries.filter(e => e.box.checked);
+        const blocked = busy || running || recovery;
+        const invalid = blocked || !checked.length || checked.length > 50;
+        const mixed = new Set(checked.map(e => e.row.batch)).size > 1;
+        const unsupported = checked.some(e => e.row.can_rejudge === false);
+        buttons.forEach(b => b.disabled = !writable || invalid || checked.some(e => !e.select.value));
+        retry.disabled = invalid || mixed || unsupported;
+        el("wbRefresh").disabled = busy;
+        entries.forEach(e => { e.box.disabled = busy; e.select.disabled = busy; });
+        el("wbManualCount").textContent = loaded ? `（待处理 ${entries.length} · 已选 ${checked.length}）` : "";
+        const help = running ? "任务运行中，可只读刷新。任务结束后才能保存或申请复判。" : recovery ? "任务等待恢复，请先在任务作业台处理。" :
+          loaded && !writable ? "当前为测试模式或未开启 WorkBuddy 写入，不能保存分类。" :
+          checked.length > 50 ? "每次最多选择 50 条。" : mixed ? "申请复判时请只勾选同一批次的记录。" :
+          unsupported ? "所选记录含分类冲突，请人工选择最终类别。" :
+          entries.length ? "选择最终类别后可保存。只勾选记录可申请下次 AI 复判。" : "";
+        el("wbHint").textContent = [summaryText, help].filter(Boolean).join(" ");
+        const tabCount = el("wbTabCount");
+        if (tabCount) {
+          tabCount.textContent = loaded ? String(entries.length) : "…";
+        }
+      }
+      const wbTabLink = document.querySelector('.seg-tab[href="#wbManual"]');
+      wbTabLink?.addEventListener("click", () => {
+        const details = el("wbManual");
+        if (details) details.open = true;
+      });
+      const manualTab = document.querySelector('.seg-tab[href="/review"]');
+      details.addEventListener("toggle", () => {
+        for (const tab of [manualTab, wbTabLink]) {
+          if (!tab) continue;
+          const active = tab === wbTabLink ? details.open : !details.open;
+          tab.classList.toggle("active", active);
+          if (active) tab.setAttribute("aria-current", "page");
+          else tab.removeAttribute("aria-current");
+        }
+        if (!details.open && location.hash === "#wbManual") history.replaceState(null, "", location.pathname);
+      });
+      if (location.hash === "#wbManual") details.open = true;
+      async function loadManual(refresh = false) {
+        busy = true;
+        message.textContent = refresh ? "正在只读回查 ERP，请稍候…" : "正在读取复核队列…";
+        sync();
+        try {
+          const response = await fetch(refresh ? "/api/workbuddy/manual/refresh" : "/api/workbuddy/manual",
+                                       {method: refresh ? "POST" : "GET"});
+          const data = await response.json();
+          if (!response.ok) throw Error(data.detail || "读取复核队列失败");
+          if (!Array.isArray(data.unchecked)) throw Error("当前控制台仍在使用旧版复核接口。请在任务空闲时重启 Web UI。");
+          const {rows, categories, unchecked = [], queued = 0} = data;
+          writable = data.write_enabled === true;
+          loaded = true;
+          if (typeof data.running === "boolean") running = data.running;
+          recovery = !!data.recovery;
+          const pending = el("wbUnchecked");
+          pending.hidden = !unchecked.length;
+          pending.querySelector("summary").textContent = `待核实 ${unchecked.length} 条，刷新 ERP 后确认`;
+          pending.querySelector("ul").replaceChildren(...unchecked.map(r => {
+            const li = document.createElement("li");
+            li.textContent = `${r.number} / ${r.seq} · ${r.reason}`;
+            return li;
+          }));
+          summaryText = [refresh ? `已回查 ${data.checked} 条。` : "显示最近回查结果。",
+            queued ? `${queued} 条已申请复判，等待下次对应清单任务。` : "",
+            !rows.length ? "暂无已确认待处理记录。" : ""].filter(Boolean).join(" ");
+          el("wbTable").hidden = !rows.length;
+          el("wbManualRows").replaceChildren();
+          entries = rows.map(row => {
+            const tr = el("wbManualRows").insertRow();
+            const box = document.createElement("input");
+            box.type = "checkbox";
+            box.setAttribute("aria-label", "选择 " + row.name);
+            tr.insertCell().append(box);
+            const label = row.number + " / " + row.seq;
+            const absent = row.has_decision === false ? "旧批次未记录" : "";
+            for (const value of [label, [row.name, row.cas].filter(Boolean).join(" / "), row.model || absent || "模型未给出分类",
+                                 row.local || absent || "未命中明确规则", row.reason || "需人工确认最终类别"]) {
+              tr.insertCell().textContent = value;
+            }
+            const select = document.createElement("select");
+            select.setAttribute("aria-label", label + " 最终类别");
+            select.add(new Option("请选择", ""));
+            categories.forEach(c => select.add(new Option(c, c)));
+            tr.insertCell().append(select);
+            Array.from(tr.cells).forEach((cell, i) => cell.dataset.label = tr.closest("table").tHead.rows[0].cells[i].textContent);
+            select.onchange = () => { box.checked = !!select.value; sync(); };
+            box.onchange = sync;
+            return {row, label, box, select};
+          });
+          message.textContent = "";
+          return true;
+        } catch (err) { el("wbMessage").textContent = err.message; }
+        finally { busy = false; sync(); }
+      }
+      retry.onclick = async () => {
+        const selected = entries.filter(e => e.box.checked);
+        const reason = prompt(`为 ${selected.length} 条记录申请下次 AI 复判。本次仅登记，不写入 ERP。请填写原因。`);
+        if (!reason?.trim()) return;
+        busy = true;
+        sync();
+        try {
+          const response = await fetch("/api/workbuddy/rejudge_review", {method:"POST", headers:{"Content-Type":"application/json"},
+            body:JSON.stringify({batch_id:selected[0].row.batch, record_keys:selected.map(e => e.row.key), reason:reason.trim()})});
+          const data = await response.json();
+          if (!response.ok) throw Error(data.detail || "复判申请失败");
+          if (await loadManual()) message.textContent = "已登记复判申请，未写入 ERP。";
+        } catch (err) { message.textContent = err.message; }
+        finally { busy = false; sync(); }
+      };
+      buttons.forEach((button, index) => button.onclick = async () => {
+        const selected = entries.filter(e => e.box.checked);
+        const summary = selected.map(e => e.label + " " + e.row.name + " → " + e.select.value).join("\n");
+        if (!confirm(`${button.textContent}（${selected.length} 条，写入 ERP）？\n${summary}`)) return;
+        const payload = {library: index === 1, rows: selected.map(({row, select}) =>
+          ({batch: row.batch, key: row.key, category: select.value}))};
+        busy = true;
+        sync();
+        try {
+          const ticket = await operationTicket("workbuddy/manual", payload);
+          const response = await fetch("/api/workbuddy/manual", {method:"POST", headers:{"Content-Type":"application/json"},
+            body:JSON.stringify({...payload, ticket})});
+          const result = await response.json();
+          if (!response.ok || !result.started) throw Error(result.detail || result.message || "未启动");
+          el("wbMessage").textContent = "任务已启动，等待 ERP 回读。";
+          let status;
+          do {
+            await new Promise(resolve => setTimeout(resolve, 2000));
+            status = (await (await fetch("/api/status")).json()).status;
+          } while (status.running);
+          if (await loadManual()) message.textContent = "任务结束：" + status.result_label + "。请核对剩余明细和运行日志。";
+        } catch (err) { el("wbMessage").textContent = err.message; }
+        finally { busy = false; sync(); }
+      });
+      el("wbRefresh").onclick = () => {
+        if (!entries.some(e => e.box.checked) || confirm("刷新将清除当前选择，继续吗？")) loadManual(true);
+      };
+      loadManual();
+    }
     const runForm = document.querySelector("#runForm");
     const settingsForm = document.querySelector("#settingsForm");
     const reviewState = {
@@ -553,7 +703,32 @@
       try {
         const data = await readDashboardJSON("/api/stopped-tasks");
         body.innerHTML = "";
-        for (const task of data.tasks || []) {
+        const tasks = data.tasks || [];
+        const taskCount = tasks.length;
+        const stoppedBadge = document.querySelector("#stoppedTasksBadge");
+        if (stoppedBadge) {
+          stoppedBadge.textContent = `待核对 ${taskCount} 条`;
+          stoppedBadge.classList.toggle("has-pending", taskCount > 0);
+        }
+        const controlDetails = document.querySelector("#runControlFooterDetails");
+        if (controlDetails) {
+          if (!controlDetails.dataset.collapseBound) {
+            controlDetails.dataset.collapseBound = "true";
+            const label = document.querySelector("#runControlToggleLabel");
+            const syncLabel = () => {
+              if (label) label.textContent = controlDetails.open ? "收起" : "展开";
+            };
+            syncLabel();
+            controlDetails.querySelector("summary")?.addEventListener("click", () => {
+              controlDetails.dataset.userToggled = "true";
+            });
+            controlDetails.addEventListener("toggle", syncLabel);
+          }
+          if (taskCount > 0 && controlDetails.dataset.userToggled !== "true") {
+            controlDetails.open = true;
+          }
+        }
+        for (const task of tasks) {
           const row = document.createElement("tr");
           const details = task.details || {};
           row.innerHTML = `<td>${escapeHtml(task.task_id.slice(0, 12))}</td><td>${escapeHtml(task.action)}</td><td>${escapeHtml(task.phase)}</td><td>${escapeHtml(String(details.saved ?? "-"))} / ${escapeHtml(String(details.pending_library ?? "-"))}</td><td><label class="check"><input type="checkbox" aria-label="已人工核对 ERP、投递与结果文件">已核对</label></td><td><div class="task-state-actions"><button type="button">核对恢复</button></div></td>`;
@@ -637,6 +812,8 @@
     function renderTaskControl(status = {}) {
       currentControlTaskId = status.task_id || "";
       controlRunning = Boolean(status.running);
+      document.body.dataset.taskRunning = controlRunning ? "true" : "false";
+      window.dispatchEvent(new CustomEvent("reagent:task-state", { detail: { running: controlRunning } }));
       const control = status.control || {};
       setText("#controlTaskId", currentControlTaskId ? currentControlTaskId.slice(0, 12) : "-");
       setText("#controlTaskState", control.label || "-");
@@ -941,6 +1118,10 @@
     }
 
     const workbuddyCandidates = document.querySelector("#workbuddyCandidates");
+    document.querySelector("#workbuddyDispatchModeSelect")?.addEventListener("change", (event) => {
+      const options = document.querySelector("#desktopOptions");
+      if (options) options.open = event.target.value === "desktop";
+    });
     const detectWorkBuddy = document.querySelector("#detectWorkBuddy");
     const workbuddyDetectionState = document.querySelector("#workbuddyDetectionState");
     detectWorkBuddy?.addEventListener("click", async () => {
@@ -1062,6 +1243,10 @@
         const params = new URLSearchParams({keep_days: days.value, keep_backups: backups.value});
         const {response, payload} = await fetchDashboardJSON(`/api/maintenance/retention?${params}`);
         if (!response.ok) throw new Error(apiErrorMessage(payload));
+        const last = payload.last_cleanup;
+        setText("#lastCleanupStatus", !last?.day ? "暂无自动清理记录" : last.disabled ? "自动清理已关闭" :
+          last.error ? last.day + " 自动清理未完成" :
+          last.at + " 已清理 " + last.count + " 项，释放 " + storageBytes(last.bytes) + "，跳过 " + last.skipped + " 项");
         setText("#retentionPreviewStatus", payload.candidate_count
           ? `候选 ${payload.candidate_count} 项，共 ${storageBytes(payload.candidate_bytes)}；另有 ${payload.protected_count} 项保留。未删除任何文件。`
           : `没有符合条件的候选；${payload.protected_count} 项保留。未删除任何文件。`);
@@ -1318,7 +1503,7 @@
       }
       body.innerHTML = "";
       if (!rows || rows.length === 0) {
-        body.innerHTML = tableEmptyHtml(8, "暂无建议结果", "生成审批建议后，结果会显示在这里。");
+        body.innerHTML = tableEmptyHtml(7, "暂无建议结果", "生成审批建议后，结果会显示在这里。");
         renderEvidence(null);
         return;
       }
@@ -1333,7 +1518,6 @@
           <td>${escapeHtml(row["标准化名称"])}</td>
           <td>${escapeHtml(suggestionSourceLabel(row["查询来源"]))}</td>
           <td><span class="category suggestion-category">${escapeHtml(row["最终建议类别"])}</span></td>
-          <td>${escapeHtml(row["置信度"])}</td>
           <td><span class="status-badge ${manual === "true" ? "status-warning" : ""}">${manual === "true" ? "待人工复核" : manual === "false" ? "无需复核" : "未标注"}</span></td>
         `;
         tr.addEventListener("click", () => {
@@ -2374,6 +2558,9 @@
     }
 
     on("#closeMemoryRecord", "click", () => document.querySelector("#memoryRecordDialog").close());
+    on("#memoryRecordDialog", "click", (event) => {
+      if (event.target === event.currentTarget) event.currentTarget.close();
+    });
 
     function selectMemoryRow(tr) {
       document.querySelectorAll(".memory-row-selected").forEach((item) => item.classList.remove("memory-row-selected"));
@@ -2387,33 +2574,53 @@
       if (!row) {
         panel.innerHTML = `
           <div class="memory-detail-empty">
-            <strong>\u5f53\u524d\u8bb0\u5f55</strong>
-            <span>\u6682\u65e0\u8bb0\u5fc6\u5e93\u8bb0\u5f55\u3002\u5bfc\u5165\u5ba1\u6279\u5efa\u8bae\u6216\u5237\u65b0\u6570\u636e\u540e\u53ef\u5728\u8fd9\u91cc\u67e5\u770b\u6458\u8981\u3002</span>
+            <strong>当前记录</strong>
+            <span>暂无记忆库记录。导入审批建议或刷新数据后可在这里查看摘要。</span>
           </div>
         `;
         return;
       }
+      const category = tr?.querySelector(".memory-category")?.value || "";
+      const recordId = row.id || tr?.dataset.id || "-";
       panel.innerHTML = `
         <div class="memory-detail-head">
           <div>
-            <span>\u5f53\u524d\u8bb0\u5f55</span>
+            <span>当前编辑记录</span>
             <strong>${escapeHtml(row.standard_name || row.cleaned_name || row.raw_name || "-")}</strong>
           </div>
-          <small>ID ${escapeHtml(row.id || tr?.dataset.id || "-")}</small>
+          <div class="memory-detail-badges">
+            ${category ? `<span class="memory-detail-cat-pill">${escapeHtml(category)}</span>` : ""}
+            <span class="memory-detail-id-pill mono">#${escapeHtml(recordId)}</span>
+          </div>
         </div>
         <div class="memory-detail-edit-grid">
-          <label>CAS <input data-memory-field="cas" value="${escapeHtml(row.cas || "")}"></label>
-          <label>ERP \u539f\u59cb\u540d <input data-memory-field="raw_name" value="${escapeHtml(row.raw_name || "")}"></label>
-          <label>\u6e05\u6d17\u540d <input data-memory-field="cleaned_name" value="${escapeHtml(row.cleaned_name || "")}"></label>
-          <label>\u6807\u51c6\u540d <input data-memory-field="standard_name" value="${escapeHtml(row.standard_name || "")}"></label>
-          <label>置信度 <input data-memory-field="confidence" value="${escapeHtml(safe(row.confidence, ""))}"></label>
-          <label class="memory-detail-reason">\u5907\u6ce8 <textarea data-memory-field="reason">${escapeHtml(row.reason || "")}</textarea></label>
+          <label>CAS 号<input class="mono" data-memory-field="cas" placeholder="例如 115-10-6" value="${escapeHtml(row.cas || "")}"></label>
+          <label>ERP 原始名<input data-memory-field="raw_name" value="${escapeHtml(row.raw_name || "")}"></label>
+          <label>清洗名<input data-memory-field="cleaned_name" value="${escapeHtml(row.cleaned_name || "")}"></label>
+          <label>标准名<input data-memory-field="standard_name" value="${escapeHtml(row.standard_name || "")}"></label>
+          <label class="memory-detail-reason">判定依据 / 备注<textarea rows="5" data-memory-field="reason" placeholder="填写判定依据或人工复核备注…">${escapeHtml(row.reason || "")}</textarea></label>
+          <details class="memory-detail-advanced">
+            <summary>
+              <span class="run-collapse-caret" aria-hidden="true"></span>
+              <span>高级信息</span>
+              <span class="memory-advanced-hint">置信度等内部评分字段</span>
+            </summary>
+            <div class="memory-detail-advanced-body">
+              <label>置信度<input class="mono" data-memory-field="confidence" placeholder="0.00 – 1.00" value="${escapeHtml(safe(row.confidence, ""))}"></label>
+            </div>
+          </details>
         </div>
         <div class="memory-detail-actions">
-          <button type="button" id="memoryDetailSave" class="memory-save-action">\u4fdd\u5b58\u5f53\u524d\u8bb0\u5f55</button>
-          <span id="memoryDetailStatus" role="status"></span>
+          <span id="memoryDetailStatus" class="memory-detail-status" role="status"></span>
+          <div class="button-row">
+            <button type="button" class="memory-detail-cancel">取消</button>
+            <button type="button" id="memoryDetailSave" class="primary memory-save-action">保存当前记录</button>
+          </div>
         </div>
       `;
+      panel.querySelector(".memory-detail-cancel")?.addEventListener("click", () => {
+        document.querySelector("#memoryRecordDialog")?.close();
+      });
       if (!tr) return;
       panel.querySelector("#memoryDetailSave")?.addEventListener("click", () => {
         const payload = Object.fromEntries(Array.from(panel.querySelectorAll("[data-memory-field]"),
@@ -2664,29 +2871,160 @@
       return "其他";
     }
 
+    function formatArtifactSize(bytes) {
+      const n = Number(bytes || 0);
+      if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+      return `${Math.max(1, Math.ceil(n / 1024))} KB`;
+    }
+
+    function artifactTypeMeta(item) {
+      const name = String(item?.name || "").toLowerCase();
+      const match = name.match(/\.([a-z0-9]+)$/);
+      const ext = match ? match[1].toUpperCase() : "FILE";
+      if (/\.(xlsx|xls|csv|tsv)$/.test(name)) {
+        return {
+          group: "Excel / 数据",
+          kindClass: "is-excel",
+          ext,
+          isImage: false,
+          isHtml: false,
+          iconSvg: `<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M8 13h8M8 17h8M10 9v8"/></svg>`,
+        };
+      }
+      if (/\.(png|jpg|jpeg|webp)$/.test(name)) {
+        return {
+          group: "截图",
+          kindClass: "is-image",
+          ext,
+          isImage: true,
+          isHtml: false,
+          iconSvg: `<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 16-5-5-8 8"/></svg>`,
+        };
+      }
+      if (/\.(html|htm)$/.test(name)) {
+        return {
+          group: "HTML 页面",
+          kindClass: "is-html",
+          ext,
+          isImage: false,
+          isHtml: true,
+          iconSvg: `<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>`,
+        };
+      }
+      if (/\.(log|txt)$/.test(name)) {
+        return {
+          group: "运行日志",
+          kindClass: "is-log",
+          ext,
+          isImage: false,
+          isHtml: false,
+          iconSvg: `<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>`,
+        };
+      }
+      return {
+        group: "其他",
+        kindClass: "is-other",
+        ext,
+        isImage: false,
+        isHtml: false,
+        iconSvg: `<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`,
+      };
+    }
+
     let artifactItems = [];
     on("#artifactTypeFilter", "change", () => renderArtifacts(artifactItems));
+    on("#artifactSearchInput", "input", () => renderArtifacts(artifactItems));
+    document.querySelectorAll("[data-artifact-kpi]").forEach((tile) => {
+      tile.addEventListener("click", () => {
+        const filterEl = document.querySelector("#artifactTypeFilter");
+        if (filterEl) filterEl.value = tile.dataset.artifactKpi || "";
+        renderArtifacts(artifactItems);
+      });
+    });
+    on("#artifactViewGrid", "click", () => {
+      document.querySelector("#artifactViewGrid")?.classList.add("active");
+      document.querySelector("#artifactViewList")?.classList.remove("active");
+      document.querySelector("#artifactList")?.classList.remove("is-list-view");
+    });
+    on("#artifactViewList", "click", () => {
+      document.querySelector("#artifactViewList")?.classList.add("active");
+      document.querySelector("#artifactViewGrid")?.classList.remove("active");
+      document.querySelector("#artifactList")?.classList.add("is-list-view");
+    });
+    on("#artifactList", "click", (event) => {
+      const btn = event.target.closest(".artifact-preview-btn");
+      if (!btn) return;
+      const dialog = document.querySelector("#artifactPreviewDialog");
+      const img = document.querySelector("#artifactPreviewImg");
+      if (!dialog || !img) return;
+      img.src = btn.dataset.previewUrl || "";
+      setText("#artifactPreviewTitle", btn.dataset.previewName || "截图预览");
+      setText("#artifactPreviewMeta", btn.dataset.previewMeta || "");
+      const dl = document.querySelector("#artifactPreviewDownload");
+      if (dl) dl.href = btn.dataset.previewUrl || "#";
+      dialog.showModal();
+    });
+    on("#artifactPreviewClose", "click", () => {
+      document.querySelector("#artifactPreviewDialog")?.close();
+    });
+    on("#artifactPreviewDialog", "click", (event) => {
+      if (event.target === event.currentTarget) event.currentTarget.close();
+    });
+
     function renderArtifacts(items) {
       const holder = document.querySelector("#artifactList");
       const meta = document.querySelector("#artifactMeta");
       if (!holder) return;
       artifactItems = items || [];
-      const type = document.querySelector("#artifactTypeFilter")?.value;
-      items = artifactItems.filter((item) => !type || artifactGroupName(item) === type);
+
+      let excelCount = 0;
+      let imageCount = 0;
+      let htmlCount = 0;
+      let logCount = 0;
+      let totalBytes = 0;
+      artifactItems.forEach((item) => {
+        totalBytes += Number(item.size || 0);
+        const grp = artifactGroupName(item);
+        if (grp === "Excel / 数据") excelCount += 1;
+        else if (grp === "截图") imageCount += 1;
+        else if (grp === "HTML 页面") htmlCount += 1;
+        else if (grp === "运行日志") logCount += 1;
+      });
+      setText("#artifactTotalBadge", String(artifactItems.length));
+      setText("#artifactCountAll", String(artifactItems.length));
+      setText("#artifactSizeAll", `共 ${formatArtifactSize(totalBytes)}`);
+      setText("#artifactCountExcel", String(excelCount));
+      setText("#artifactCountImage", String(imageCount));
+      setText("#artifactCountHtml", String(htmlCount));
+      setText("#artifactCountLogSub", `含运行日志 ${logCount} 份`);
+
+      const type = document.querySelector("#artifactTypeFilter")?.value || "";
+      document.querySelectorAll("[data-artifact-kpi]").forEach((tile) => {
+        tile.classList.toggle("active", (tile.dataset.artifactKpi || "") === type);
+      });
+
+      const query = String(document.querySelector("#artifactSearchInput")?.value || "").trim().toLowerCase();
+      const filtered = artifactItems.filter((item) => {
+        if (type && artifactGroupName(item) !== type) return false;
+        if (!query) return true;
+        const haystack = `${item.name || ""} ${displayTime(item.modified)}`.toLowerCase();
+        return haystack.includes(query);
+      });
+
       holder.innerHTML = "";
-      if (!items || items.length === 0) {
-        if (meta) meta.textContent = type ? "此类型暂无产物" : "暂无可下载产物";
+      if (!filtered.length) {
+        if (meta) meta.textContent = type || query ? "当前筛选条件下暂无产物" : "暂无可下载产物";
         holder.innerHTML = `
           <div class="artifact-empty">
-            <strong>暂无产物</strong>
+            <strong>暂无匹配产物</strong>
             <span>运行采集或审批建议任务后，下载项会显示在这里。</span>
           </div>
         `;
         return;
       }
-      if (meta) meta.textContent = `显示 ${items.length} / ${artifactItems.length} 个产物，组内按最新更新排序。`;
+      if (meta) meta.textContent = `显示 ${filtered.length} / ${artifactItems.length} 个产物，组内按最新更新排序。`;
       const groups = new Map();
-      [...items].sort((a, b) => String(b.modified || "").localeCompare(String(a.modified || ""))).forEach((item) => {
+      [...filtered].sort((a, b) => String(b.modified || "").localeCompare(String(a.modified || ""))).forEach((item) => {
         const groupName = artifactGroupName(item);
         if (!groups.has(groupName)) groups.set(groupName, []);
         groups.get(groupName).push(item);
@@ -2694,23 +3032,43 @@
       groups.forEach((groupItems, groupName) => {
         const section = document.createElement("section");
         section.className = "artifact-group";
+        const head = document.createElement("div");
+        head.className = "artifact-group-head";
         const title = document.createElement("h3");
         title.className = "artifact-group-title";
-        title.textContent = `${groupName} · ${groupItems.length}`;
+        title.textContent = groupName;
+        const countBadge = document.createElement("span");
+        countBadge.className = "seg-count";
+        countBadge.textContent = String(groupItems.length);
+        head.append(title, countBadge);
+
         const list = document.createElement("div");
         list.className = "artifact-group-list";
         groupItems.forEach((item) => {
-          const link = document.createElement("a");
-          link.href = item.download_url;
-          link.className = "artifact";
-          link.innerHTML = `
-            <strong>${escapeHtml(item.name)}</strong>
-            <span>${escapeHtml(displayTime(item.modified))} · ${Math.ceil(item.size / 1024)} KB</span>
+          const itemMeta = artifactTypeMeta(item);
+          const sizeLabel = formatArtifactSize(item.size || 0);
+          const timeLabel = displayTime(item.modified);
+          const card = document.createElement("article");
+          card.className = `artifact artifact-card ${itemMeta.kindClass}`;
+          const previewAction = itemMeta.isImage
+            ? `<button type="button" class="artifact-preview-btn" data-preview-url="${escapeHtml(item.download_url)}" data-preview-name="${escapeHtml(item.name)}" data-preview-meta="${escapeHtml(timeLabel)} · ${escapeHtml(sizeLabel)}">预览</button>`
+            : itemMeta.isHtml
+              ? `<a class="ghost-link artifact-action-link" href="${escapeHtml(item.download_url)}" target="_blank" rel="noreferrer">打开</a>`
+              : "";
+          card.innerHTML = `
+            <div class="artifact-icon" aria-hidden="true">${itemMeta.iconSvg}</div>
+            <div class="artifact-info">
+              <strong title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</strong>
+              <span><em class="artifact-ext">${escapeHtml(itemMeta.ext)}</em>${escapeHtml(timeLabel)} · ${escapeHtml(sizeLabel)}</span>
+            </div>
+            <div class="artifact-actions">
+              ${previewAction}
+              <a class="ghost-link artifact-action-link primary-tint" href="${escapeHtml(item.download_url)}" download>下载</a>
+            </div>
           `;
-          list.appendChild(link);
+          list.appendChild(card);
         });
-        section.appendChild(title);
-        section.appendChild(list);
+        section.append(head, list);
         holder.appendChild(section);
       });
     }
@@ -2850,6 +3208,7 @@
       renderDingtalkConnection(data.dingtalk_stream || {});
       const status = data.status || {};
       renderTaskControl(status);
+      if (typeof updateManualStatus === "function") updateManualStatus(status);
       const runSummary = status.summary || {};
       const runtime = data.runtime || {};
       const todoTasks = data.todo_tasks || {};

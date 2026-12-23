@@ -49,6 +49,30 @@ def test_submit_only_after_full_validation_and_confirm_twice(harness):
     h.button.click.assert_called_once()
 
 
+def test_unverified_model_category_saves_without_submitting_list(harness):
+    h = harness
+    h.bridge.batches.return_value = [{
+        "batch_id": "model-batch", "status": "completed", "items": [{
+            "key": "model-row", "input": {"试剂清单号": "SJ001"}, "status": "saved",
+            "model_adopted_unverified": True,
+        }],
+    }]
+    assert h.service.local_block("SJ001") == "存在已保存但仍待核验的 AI 判定"
+    h.service.run(["SJ001"])
+    h.button.click.assert_not_called()
+
+
+def test_saved_receipt_must_match_even_when_live_snapshots_are_stable(harness):
+    h = harness
+    h.bridge.batches.return_value = [{"status": "completed", "items": [{
+        "status": "saved", "erp_category": "异味",
+        "input": {"试剂清单号": "SJ001", "_erp_record_id": "1", "试剂名称": "sample", "CAS号": "1"},
+    }]}]
+    h.service.run(["SJ001"])
+    h.button.click.assert_not_called()
+    assert not h.service.receipt("SJ001")
+
+
 def test_delayed_todo_and_parent_state_are_polled_without_resubmitting(harness):
     h = harness
     ticks = []

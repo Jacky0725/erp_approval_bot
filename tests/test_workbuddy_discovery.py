@@ -103,7 +103,12 @@ def test_settings_candidate_selection_in_desktop_and_mobile_browser(monkeypatch)
             page.route("**/*", fulfill)
             page.goto("http://localhost:8000/settings")
             section = page.locator(".settings-section").filter(has=page.get_by_role("heading", name="WorkBuddy / CodeBuddy 投递配置"))
-            section.get_by_role("button", name="展开").click()
+            assert section.get_by_role("button", name="收起").get_attribute("aria-expanded") == "true"
+            assert section.locator('[name="workbuddy_max_workers"]').is_visible()
+            assert section.locator('[name="workbuddy_rules_mode"]').is_visible()
+            desktop = section.locator("#desktopOptions")
+            if desktop.get_attribute("open") is None:
+                desktop.locator("summary").click()
             section.get_by_role("button", name="检测客户端").click()
             section.get_by_label("WorkBuddy 客户端候选").select_option(candidates[0]["path"])
             assert section.get_by_label("客户端路径").input_value() == candidates[0]["path"]

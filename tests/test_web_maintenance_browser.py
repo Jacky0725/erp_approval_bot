@@ -85,12 +85,15 @@ def test_policy_and_maintenance_controls_in_desktop_and_mobile(tmp_path, monkeyp
                 expect(page.get_by_label("单文件归档大小（MiB）")).to_be_visible()
                 assert save.call_count == previous_saves
                 page.get_by_label("单文件归档大小（MiB）").fill("16")
+                page.get_by_label("每日空闲清理").select_option("false")
+                page.locator('[name="snapshot_days"]').fill("36")
                 page.get_by_role("button", name="保存设置", exact=True).click()
                 expect(page.locator("#settingsSaveState")).to_have_text("已保存")
                 form = save.call_args.args[0]
                 assert form["llm_manual_review_advice_mode"] == "batch"
                 assert form["adopt_llm_second_opinion_when_rule_unresolved"] == "false"
                 assert form["enable_llm_manual_review_advice"] == "true" and form["audit_log_max_mib"] == "16"
+                assert form["auto_cleanup"] == "false" and form["snapshot_days"] == "36"
                 page.get_by_role("button", name="生成清理预览").click()
                 expect(page.locator("#retentionPreviewStatus")).to_contain_text("候选 1 项")
                 expect(page.locator("#retentionPreviewTable")).to_contain_text(dangerous_name)

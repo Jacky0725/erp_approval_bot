@@ -19,6 +19,7 @@ _SCHEMA_CACHE: dict[tuple[int, str], tuple[int, int, int]] = {}
 
 
 RAW_NAME_KEY = "\u8bd5\u5242\u540d\u79f0"
+UNKNOWN_NAME_ONLY = "[仅原名复用未知分类]"
 CAS_KEY = "CAS\u53f7"
 FINAL_CATEGORY_KEY = "\u6700\u7ec8\u5efa\u8bae\u7c7b\u522b"
 CONFIDENCE_KEY = "\u7f6e\u4fe1\u5ea6"
@@ -47,6 +48,25 @@ class ReagentMemory:
         configured = paths.get("reagent_memory_sqlite", "data/reagent_memory.sqlite")
         return self.root_dir / configured
 
+    @staticmethod
+    def can_reuse_unknown(row, raw_name, cas="", record=None):
+        """Only explicitly reviewed category-only rows with unchanged input."""
+        record = record or {}
+        from reagent_name_rules import known_family_rule
+        if known_family_rule(raw_name):
+            return False
+        details = ("_formulation_spec", "spec", "规格", "规格单位", "spec_unit_id", "desc", "配方",
+                   "成分", "浓度", "溶剂", "备注", "composition", "concentration", "solvent")
+        return bool(
+            row["final_category"] == UNKNOWN_CATEGORY and str(row["source"]).startswith("workbuddy:")
+            and str(row["reason"] or "").startswith(UNKNOWN_NAME_ONLY)
+            and raw_name and raw_name.strip() == row["raw_name"]
+            and not row["cas"] and not ReagentMemory._norm_cas(cas)
+            and not any(ReagentMemory._norm_cas(record.get(k)) for k in ("CAS号", "cas_code", "cas"))
+            and not any(record.get(k) for k in details)
+            and (not record.get("type") or record["type"] == row["specification"])
+        )
+
     def lookup(
         self,
         *,
@@ -54,6 +74,7 @@ class ReagentMemory:
         standard_name: str = "",
         cleaned_name: str = "",
         raw_name: str = "",
+        record: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         values = {
             "cas": self._norm_cas(cas),
@@ -69,6 +90,12 @@ class ReagentMemory:
                 params.append(value)
         if not clauses:
             return None
+
+        def eligible(row):
+            if self.is_unsafe_reusable_evidence(row):
+                return False
+            return (not str(row["reason"] or "").startswith(UNKNOWN_NAME_ONLY)
+                    or self.can_reuse_unknown(row, raw_name, cas, record))
 
         sql = f"""
             SELECT *
@@ -93,7 +120,7 @@ class ReagentMemory:
                             sql.replace(f"({' OR '.join(clauses)})", "raw_name_key = ?"),
                             [raw_name_key],
                         ).fetchall()
-                        if not self.is_unsafe_reusable_evidence(candidate)
+                        if eligible(candidate)
                     ]
                     if raw_candidates:
                         raw_values = {"cas": "", "standard_name": "", "cleaned_name": "", "raw_name": raw_name_key}
@@ -113,7 +140,7 @@ class ReagentMemory:
                 candidates = [
                     candidate
                     for candidate in conn.execute(sql, params).fetchall()
-                    if not self.is_unsafe_reusable_evidence(candidate)
+                    if eligible(candidate)
                 ]
                 if not candidates:
                     return None
@@ -138,6 +165,7 @@ class ReagentMemory:
     def record_workbuddy_result(
         self, batch_id: str, item_key: str, identity: dict[str, Any],
         result: dict[str, Any], *, synced: bool = False, verified_spelling: dict | None = None,
+        reusable: bool = True,
     ) -> None:
         """Retain the batch result and reuse it only after confirmed ERP sync."""
         source = f"workbuddy:{batch_id}:{item_key}"
@@ -180,7 +208,7 @@ class ReagentMemory:
                         (now, now, name, self._norm(name), cas, self._norm_cas(cas), category, reason, source, int(unresolved)),
                     )
                     record_id = int(cursor.lastrowid)
-                if category_consensus or to_erp_property(category, self.settings) == UNKNOWN_CATEGORY:
+                if not reusable or category_consensus or to_erp_property(category, self.settings) == UNKNOWN_CATEGORY:
                     conn.execute("UPDATE reagent_memory SET cas='', cas_key='', reusable=0 WHERE id=?", (record_id,))
                     return
                 if not synced or unresolved or (existing and existing["conflict"]):
@@ -213,6 +241,32 @@ class ReagentMemory:
                          verified_cas, verified_spelling["url"], source + ":" + verified_spelling["source_id"],
                          self._norm(name), self._norm(fixed), verified_cas),
                     )
+
+    def verified_batch_sources(self, names: list[str]) -> dict[str, dict]:
+        """Read-only candidates. Callers must rebind the frozen evidence and reclassify."""
+        keys = {self._norm(name) for name in names if name}
+        if not keys or not self.path.is_file():
+            return {}
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"""SELECT raw_name, raw_name_key, source, reason, final_category, cas,
+                           conflict, reusable, need_manual_review
+                    FROM reagent_memory WHERE raw_name_key IN ({','.join('?' for _ in keys)})
+                    ORDER BY updated_at DESC, id DESC""", tuple(keys))
+            candidates, blocked = {}, set()
+            for row in rows:
+                name = row["raw_name"]
+                if row["conflict"]:
+                    blocked.add(name)
+                if not row["reusable"] or row["need_manual_review"]:
+                    continue
+                previous = candidates.get(name)
+                if previous and previous["final_category"] != row["final_category"]:
+                    blocked.add(name)
+                if (not previous and str(row["source"]).startswith("workbuddy:")
+                        and "ERP同步=成功" in str(row["reason"]) and not self.is_unsafe_reusable_evidence(row)):
+                    candidates[name] = dict(row)
+        return {name: row for name, row in candidates.items() if name not in blocked}
 
     def spelling_hints(self, names: list[str]) -> dict[str, dict]:
         """One indexed read per batch. Ambiguous histories never supply a suggestion."""

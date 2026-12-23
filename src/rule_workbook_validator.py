@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -96,6 +97,22 @@ def validate_rule_workbook(path: str | Path) -> RuleWorkbookValidation:
     })
     if invalid_example_modes:
         errors.append(f"examples 存在执行器不支持的 match_mode：{', '.join(invalid_example_modes)}")
+    for index, rule in rules.iterrows():
+        if str(rule["match_type"]).lower() == "regex":
+            try:
+                re.compile(str(rule["pattern"]), re.I)
+            except re.error as exc:
+                errors.append(f"rules 第 {index + 2} 行正则无效：{exc}")
+    for _, group in examples.groupby(["example_name", "match_mode"]):
+        rows = ", ".join(str(index + 2) for index in group.index)
+        if group["expected_final_category"].nunique() > 1:
+            warnings.append(f"examples 第 {rows} 行同名范例预期类别不一致")
+        if group["category"].duplicated().any():
+            warnings.append(f"examples 第 {rows} 行同类别范例重复")
+    for index, value in examples["example_name"].items():
+        name = str(value).replace("（", "(").replace("）", ")")
+        if name.count("(") != name.count(")"):
+            warnings.append(f"examples 第 {index + 2} 行括号不完整")
     invalid_scopes: set[str] = set()
     for value in rules["field_scope"]:
         invalid_scopes.update(

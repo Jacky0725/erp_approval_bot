@@ -1,8 +1,10 @@
 from copy import deepcopy
+from hashlib import sha256
 import json
 from pathlib import Path
 import shutil
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -36,6 +38,180 @@ def model_row(state, category="普通类", **fields):
 
 def trace(text=""):
     return [{"tool":"WebFetch", "output": URL+" "+NAME+" CAS 1750-12-5 "+text}]
+
+
+@pytest.mark.parametrize(("policy", "suggestion", "followup", "current", "expected"), [
+    (True, "刺激性", None, "", ["刺激性"]),
+    (True, "刺激性", None, "普通类", []),
+    (True, "需人工复核", None, "", []),
+    (True, "需人工复核", "刺激性", "", ["刺激性"]),
+    (True, "刺激性", "高毒类", "", ["高毒类"]),
+    (True, "刺激性", "需人工复核", "", ["刺激性"]),
+    (False, "刺激性", None, "", []),
+])
+def test_frozen_model_category_write_policy(prepared, policy, suggestion, followup, current, expected):
+    from reagent_memory import ReagentMemory
+    from workbuddy_evidence import record_unverified_judgments
+    bridge, state, _ = prepared
+    state.update(dispatch_mode="headless", adopt_explicit_model_category=policy)
+    # Evidence processing already downgraded the raw reply to review.
+    raw = model_row(state, suggestion)
+    record_unverified_judgments(bridge, state, [raw], [])
+    if followup:
+        payload = json.dumps({"judgments": [model_row(state, followup)]}, ensure_ascii=False).encode()
+        (bridge.batch_path(state) / "evidence_repair_raw.json").write_bytes(payload)
+        state["evidence_repair"] = {"raw_result_sha256": sha256(payload).hexdigest()}
+    review = model_row(state, "需人工复核", status="ambiguous")
+    rows = finalize(bridge, state, [review])
+    freeze_and_publish_headless_result(bridge, state, rows)
+    writes = []
+    record = dict(state["items"][0]["input"], _erp_parent_state="wait", 物化特性=current)
+
+    def save(_key, category, _identity, _current):
+        writes.append(category)
+        return SimpleNamespace(saved=True, verified=True, detail="模拟回读")
+
+    client = SimpleNamespace(fetch_reagent_detail=lambda _: [record],
+                             save_physicochemical_property_by_id=save)
+    bridge.process(state, client, ReagentMemory(bridge.root_dir), dry_run=False, generate_library=True)
+    assert writes == expected
+    if expected:
+        assert state["items"][0]["status"] == "saved"
+        assert state["items"][0]["model_adopted_unverified"]
+        assert "library" not in state["items"][0]
+
+
+def test_cyclic_thioether_name_recheck_preserves_formulation_boundary(prepared):
+    bridge, state, engine = prepared
+    item = deepcopy(state["items"][0])
+    item["input"]["试剂名称"] = "环己烯硫化物(7-硫杂双环[4.1.0]庚烷)"
+    item["rejudges"] = [{"batch_id": "prior"}]
+    row = model_row(state, "异味", status="input_only", searched=False, source_url="",
+                    verification_basis="erp_input")
+    result, entry = classify(engine, item, row, [], bridge.settings, require_query_verification=False)
+    assert result["物化特性类别"] == "异味"
+    assert entry["decision_origin"] == "rule_engine"
+    item["input"]["desc"] = "复配溶液"
+    result, _ = classify(engine, item, row, [], bridge.settings, require_query_verification=False)
+    assert result["物化特性类别"] == "需人工复核"
+
+
+def test_family_replay_needs_same_identity_and_untampered_source(prepared):
+    from workbuddy_decision import replay_verified_family
+    from workbuddy_evidence import record_unverified_judgments
+    from workbuddy_bridge import record_key
+    bridge, prior, _ = prepared
+    prior.update(dispatch_mode="headless", dispatch_state="submitted", model_solution_judgment=True,
+                 require_query_verification=False)
+    old = prior["items"][0]
+    old["input"]["试剂名称"] = "环己烯硫化物"
+    old["key"] = record_key(old["input"])
+    old.pop("name_rule_plan", None)
+    url = "https://example.test/286-28-2"
+    row = model_row(prior, "异味", source_url=url, verified_cas="286-28-2", verified_name="环己烯硫化物")
+    receipts = [{"tool": "WebFetch", "output": url + " 环己烯硫化物 CAS 286-28-2 H226"}]
+    rows = record_unverified_judgments(bridge, prior, [row], receipts)
+    finalize(bridge, prior, rows, receipts)
+    prior["status"] = "review_pending"
+    old.update(status="review", error_code="MODEL_UNRESOLVED")
+    state = deepcopy(prior)
+    item = state["items"][0]
+    item["rejudges"] = [{"batch_id": prior["batch_id"], "record_key": old["key"], "request_id": "test"}]
+    parents = {prior["batch_id"]: prior}
+    assert replay_verified_family(bridge, state, item, parents)[2] == prior["batch_id"]
+    item["input"]["desc"] = "混合液"
+    assert replay_verified_family(bridge, state, item, parents) is None
+    item["input"]["desc"] = ""
+    (bridge.batch_path(prior) / "evidence_model_initial.json").write_text("{}")
+    with pytest.raises(ValueError, match="摘要"):
+        replay_verified_family(bridge, state, item, parents)
+
+
+def test_recheck_cannot_drop_incomplete_inhalation_endpoint(prepared):
+    from workbuddy_decision import missing_prior_exposure
+    bridge, parent, _ = prepared
+    row = model_row(parent, "异味")
+    finalize(bridge, parent, [row], trace("LC50 1920 mg/m3 (大鼠吸入 4h)"))
+    item = deepcopy(parent["items"][0])
+    item["rejudges"] = [{"batch_id": parent["batch_id"], "record_key": item["key"], "request_id": "test"}]
+    assert missing_prior_exposure(bridge, item, "")
+    assert missing_prior_exposure(bridge, item, "LC50 3 mg/L vapor 4 h")
+    assert not missing_prior_exposure(bridge, item, "LC50 1.92 mg/L vapor 4 h")
+
+
+def test_targeted_repair_once_and_no_category_change(prepared):
+    from workbuddy_evidence import complete_evidence
+    bridge, state, engine = prepared
+    row = model_row(state, "高毒类", verified_name=NAME, verified_cas="1750-12-5")
+    calls = []
+
+    def repair(subset, extra):
+        calls.append(len(subset["items"]))
+        assert "吸入相态" in extra
+        return [model_row(state, "异味", verified_name=NAME, verified_cas="1750-12-5")], {}, trace()
+
+    rows, meta = complete_evidence(bridge, state, [row], trace(), repair, targeted=True)
+    assert calls == [1] and meta["evidence_repair_rows"] == 1
+    assert rows[0]["物化特性类别"] == "需人工复核"
+    assert complete_evidence(bridge, state, [row], trace(), repair, targeted=True)[0] == rows
+    assert calls == [1]
+    assert finalize(bridge, state, rows, trace())[0]["物化特性类别"] == "需人工复核"
+
+
+def test_targeted_repair_requires_rule_proof(prepared):
+    from workbuddy_evidence import complete_evidence
+    bridge, state, _ = prepared
+    row = model_row(state, "高毒类", verified_name=NAME, verified_cas="1750-12-5")
+    quote = "oral LD50 20 mg/kg"
+    corrected = model_row(state, "高毒类", verified_name=NAME, verified_cas="1750-12-5",
+                          rule_facts=[{"source_url": URL, "quote": quote}])
+    rows, meta = complete_evidence(bridge, state, [row], trace(),
+                                   lambda *_: ([corrected], {}, trace(quote)), targeted=True)
+    assert meta["evidence_repair_rows"] == 1
+    assert rows[0]["物化特性类别"] == "高毒类"
+    assert finalize(bridge, state, rows, trace() + trace(quote))[0]["物化特性类别"] == "高毒类"
+
+
+def test_saved_list_audit_checks_frozen_class_and_digest(prepared):
+    from workbuddy_decision import saved_list_block
+    bridge, state, _ = prepared
+    finalize(bridge, state, [model_row(state)], trace())
+    state["items"][0].update(status="saved", erp_category="普通类")
+    assert saved_list_block(bridge, [state], "SJ001")
+    assert not saved_list_block(bridge, [state], "SJ002")
+    state["items"][0]["erp_category"] = "异味"
+    assert not saved_list_block(bridge, [state], "SJ001")
+    (bridge.batch_path(state) / "rule_decisions.json").write_text("{}")
+    with pytest.raises(ValueError, match="摘要"):
+        saved_list_block(bridge, [state], "SJ001")
+
+
+def test_batch_reuses_only_identical_results_with_independent_ids(prepared, monkeypatch):
+    import workbuddy_decision as wd
+    bridge, state, _ = prepared
+    state["model_solution_judgment"] = True
+    rows = [model_row(state)]
+    for k in ("2", "3", "4"):
+        item = deepcopy(state["items"][0])
+        item["key"] = k
+        item["reused_model_record"] = rows[0]["记录ID"]
+        item["input"].update({"序号": k, "_erp_record_id": k})
+        if k == "3":
+            item["input"]["desc"] = "浓度不同"
+        state["items"].append(item)
+        rows.append({**rows[0], "记录ID": k})
+    rows[-1]["判断依据"] += "另一份证据"
+    calls = []
+    original = wd.classify
+    def counted(engine, item, *args, **kwargs):
+        calls.append(item["key"])
+        return original(engine, item, *args, **kwargs)
+    monkeypatch.setattr(wd, "classify", counted)
+    final = finalize(bridge, state, rows, trace())
+    assert calls == [rows[0]["记录ID"], "3", "4"]
+    assert [r["记录ID"] for r in final] == [r["记录ID"] for r in rows]
+    audit = json.loads((bridge.batch_path(state) / "rule_decisions.json").read_text(encoding="utf8"))
+    assert [r["record_id"] for r in audit["decisions"]] == [r["记录ID"] for r in rows]
 
 
 def test_name_rules_are_executed_before_model_prompt(prepared):
@@ -219,6 +395,29 @@ def test_model_reason_or_other_entity_is_not_web_evidence(prepared,kind):
     assert not audit["accepted_facts"] and audit["rejected_facts"]
 
 
+@pytest.mark.parametrize(("source_name", "accept_facts"), [
+    ("样品五水合物", True),
+    ("样品三水合物", False),
+    ("无水样品", False),
+])
+def test_hydrate_policy_only_uses_facts_from_matching_form(prepared, source_name, accept_facts):
+    from rule_engine import Rule
+    from workbuddy_sources import _record
+
+    bridge, state, engine = prepared
+    if not any(r.rule_id == "BUS-HYDRATE-REFERENCE-001" for r in engine.rules):
+        engine.rules.append(Rule("普通类", "", "", ("hydrate",), (),
+                                 rule_id="BUS-HYDRATE-REFERENCE-001", match_type="business_policy"))
+    item = state["items"][0]
+    item["input"]["试剂名称"] = "样品五水合物"
+    item["input"]["CAS号"] = ""
+    row = model_row(state, "刺激性", verified_name=source_name, verified_cas="64-17-5")
+    source = _record(URL, source_name, "CAS 64-17-5 大鼠经口 LD50:120mg/kg")
+    _, audit = classify(engine, item, row, [], bridge.settings, source_records=[source],
+                        require_query_verification=False)
+    assert bool(audit["accepted_facts"]) is accept_facts
+
+
 def test_higher_model_hazard_without_rule_facts_is_not_silently_downgraded(prepared):
     bridge,state,engine=prepared
     final,audit=classify(engine,state["items"][0],model_row(state,"高毒类"),trace(),bridge.settings)
@@ -274,12 +473,58 @@ def test_identity_alternatives(prepared, cas, different, missing, expected):
                                          rule_ids=candidate_rule_categories(engine))
 
 
+@pytest.mark.parametrize("mode,cas,rule,expected", [
+    ("headless", "", "BUS-NOR-KNOWN-NOMATCH-001", "普通类"),
+    ("headless", "", "T-FLA-001", "需人工复核"),
+    ("headless", "64-17-5", "BUS-NOR-KNOWN-NOMATCH-001", "需人工复核"),
+    ("desktop", "", "BUS-NOR-KNOWN-NOMATCH-001", "需人工复核"),
+])
+def test_candidate_categories_without_identity_checks(prepared, mode, cas, rule, expected):
+    from workbuddy_decision import candidate_rule_categories
+    from workbuddy_identity import identity_result_issue
+
+    bridge, state, engine = prepared
+    state.update(dispatch_mode=mode, require_query_verification=False)
+    assert "名称、CAS和来源仅按实际掌握情况提供" in build_headless_prompt(state, bridge.batch_path(state))
+    item = state["items"][0]
+    item["input"].update({"试剂名称": "甲样品", "CAS号": cas})
+    row = model_row(state, "需人工复核", status="category_consensus", searched=False, source_url="",
+                    candidate_scope={"basis": "identity_alternatives", "complete": True},
+                    candidates=[dict(category="普通类", all_rules_checked=True, rule_ids=[r])
+                                for r in ["BUS-NOR-KNOWN-NOMATCH-001", rule]])
+    [final] = finalize(bridge, state, [row])
+    assert final["物化特性类别"] == expected
+    if expected == "普通类":
+        rules = candidate_rule_categories(engine)
+        assert "未逐项核实身份" in final["判断依据"]
+        assert not identity_result_issue(item["input"], expected, final["判断依据"],
+                                         rule_ids=rules, require_query_verification=False)
+        assert identity_result_issue(item["input"], expected, final["判断依据"], rule_ids=rules)
+
+
 def test_unknown_identity_fragments_do_not_inherit_mercapto_hazard(prepared):
     bridge,state,engine=prepared
     row=model_row(state,"未知类",status="unresolved",source_url="",searched=False)
     final,audit=classify(engine,state["items"][0],row,[],bridge.settings)
     assert final["物化特性类别"] == "未知类"
     assert audit["decision_origin"] == "llm_fallback"
+
+
+def test_model_primary_retry_can_keep_clear_model_category(prepared):
+    bridge, state, engine = prepared
+    item = state["items"][0]
+    item["rejudges"] = [{"batch_id": "prior"}]
+    row = model_row(state, "普通类", status="input_only", source_url="",
+                    searched=False, verification_basis="model_knowledge")
+    result, entry = classify(engine, item, row, [], bridge.settings,
+                             require_query_verification=False)
+    assert result["物化特性类别"] == "需人工复核"
+    assert entry["decision_origin"] == "rejudgment_missing_proof"
+    item["model_solution_judgment"] = True
+    result, entry = classify(engine, item, row, [], bridge.settings,
+                             require_query_verification=False)
+    assert result["物化特性类别"] == "普通类"
+    assert entry["decision_origin"] == "llm_fallback"
 
 
 def test_unknown_label_is_decided_locally_without_source(prepared):

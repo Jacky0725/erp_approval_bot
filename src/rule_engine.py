@@ -17,6 +17,26 @@ NORMAL_CATEGORY = "普通类"
 NAMED_ORDINARY_RULES = {"BUS-NOR-ORTHOVANADATE-001", "BUS-NOR-SELECTED-ACIDS-001", "BUS-NOR-AMINO-ACID-001"}
 FLAMMABLE_CATEGORY = "易燃液体"
 IRRITANT_CATEGORY = "刺激性"
+ANILINE_RULE = "BUS-TOX-ANILINE-TEMP-001"
+DIAZONIUM_RULE = "BUS-EXP-ARYLDIAZONIUM-001"
+MERCAPTOETHANOL_RULE = "BUS-TOX-MERCAPTOETHANOL-001"
+# Exact, anchored names only. A diazo fragment or a thiol in a derivative
+# does not establish the identity of the salt or the free alcohol.
+_THIOL = r"(?:(?:2|β|beta)-?)?(?:巯基乙醇|mercaptoethanol)"
+_SALT = (r"(?:(?:[234]-|邻|间|对)?(?:溴|氯|碘|氟|甲基|硝基)?(?:苯基?重氮|重氮苯)|4-溴硼酸重氮苯)四氟硼酸盐"
+         r"|(?:[234]-)?(?:bromo|chloro|iodo|fluoro|methyl|nitro)?benzenediazoniumtetrafluoroborate")
+NAME_EXAMPLES = {
+    DIAZONIUM_RULE: ("易爆类", "重氮化物", re.compile(_SALT, re.I)),
+    MERCAPTOETHANOL_RULE: ("高毒类", "2-巯基乙醇", re.compile(rf"{_THIOL}(?:\({_THIOL}\))?", re.I)),
+}
+DOSE_BOUND = re.compile(
+    r"(?:[<>≤≥≦≧]=?|不超过|不高于|小于等于|小于|大于等于|大于|至少|至多)\s*"
+    r"\d+(?:,\d{3})*(?:\.\d+)?\s*[muμµ]?g/kg", re.I)
+CYCLIC_THIOETHER = re.compile(
+    r"环己烯硫化物(?:[（(]7-硫杂双环\[4\.1\.0\]庚烷[）)])?"
+    r"|7-硫杂双环\[4\.1\.0\]庚烷|cyclohexene\s*sulfide|四氢噻吩|tetrahydrothiophene", re.I)
+DOSE_RANGE = re.compile(
+    r"\d+(?:\.\d+)?\s*(?:[muμµ]?g/kg\s*)?[-–—~～至]\s*\d+(?:\.\d+)?\s*[muμµ]?g/kg", re.I)
 
 
 @dataclass(frozen=True)
@@ -163,6 +183,25 @@ class RuleEngine:
                     )
                 )
 
+            # The enabled family example is the switch for this temporary
+            # business rule. Do not infer an LD50 or a CAS from the name.
+            if category == "高毒类" and "苯胺类" in category_example_keywords and not category_rules.empty:
+                rule_entries.append(Rule(
+                    category=category, rule_id=ANILINE_RULE, match_type="regex",
+                    explanation="苯胺类暂按高毒类处理", examples="", example_keywords=(),
+                    explanation_keywords=(r"(?:苯胺|甲苯胺|茴香胺|aniline|toluidine|anisidine)(?:盐酸盐|硫酸盐|hydrochloride|sulfate)?$",),
+                    field_scope=("reagent_name",), configured_confidence=0.95,
+                ))
+
+            for rule_id, (target, example, pattern) in NAME_EXAMPLES.items():
+                if category == target and example in category_example_keywords and not category_rules.empty:
+                    rule_entries.append(Rule(
+                        category=target, rule_id=rule_id, match_type="regex",
+                        explanation=example, examples="", example_keywords=(),
+                        explanation_keywords=(pattern.pattern,), field_scope=("reagent_name",),
+                        configured_confidence=0.95,
+                    ))
+
         thresholds = [
             ThresholdRule(
                 threshold_id=str(row.get("threshold_id", "")).strip(),
@@ -297,13 +336,31 @@ class RuleEngine:
         return bool(normalized and normalized != "any" and "concentration" in normalized)
 
     def classify(self, reagent_info: dict[str, Any]) -> dict[str, Any]:
-        from reagent_name_rules import direct_unknown_name_reason
+        result = self._classify(reagent_info)
+        cas = str(reagent_info.get("cas") or reagent_info.get("cas_no") or "").strip()
+        if cas not in {"", "-", "—"}:
+            name = self._example_name(reagent_info)
+            if ((NAME_EXAMPLES[MERCAPTOETHANOL_RULE][2].fullmatch(name) and cas != "60-24-2")
+                    or (name in {"4-溴硼酸重氮苯四氟硼酸盐", "4-溴重氮苯四氟硼酸盐",
+                                 "4-溴苯重氮四氟硼酸盐", "4-溴苯基重氮四氟硼酸盐",
+                                 "4-bromobenzenediazoniumtetrafluoroborate"} and cas != "673-40-5")):
+                result.update(need_manual_review=True, reason=f"{result['reason']}；名称与 CAS 不一致，须核实身份。")
+        issue = self.dose_range_issue(self._raw_reagent_text(reagent_info))
+        if issue:
+            result.update(need_manual_review=True, dose_range_issue=issue,
+                          reason=f"{result.get('reason', '')}；{issue}")
+        return result
+
+    def _classify(self, reagent_info: dict[str, Any]) -> dict[str, Any]:
+        from reagent_name_rules import direct_unknown_name_reason, identity_label, known_family_rule
         unknown_reason = direct_unknown_name_reason(reagent_info.get("reagent_name") or reagent_info.get("name") or "")
         if unknown_reason:
             return {"final_category": UNKNOWN_CATEGORY, "matched_categories": [UNKNOWN_CATEGORY],
                     "reason": unknown_reason, "confidence": 0.98, "need_manual_review": False,
                     "matched_rule_ids": ["BUS-UNK-GENERIC-NAME-001"], "rule_version": self.rule_version}
         reagent_info = self._apply_structured_alias(reagent_info)
+        if reagent_info.get("alias_cas_conflict"):
+            return self._manual_result("别名与输入 CAS 不一致，须按有效 CAS 核实身份。")
         text = self._reagent_text(reagent_info)
         raw_text = self._raw_reagent_text(reagent_info)
         if not text:
@@ -464,10 +521,12 @@ class RuleEngine:
         # Missing or unknown *property data* in a source page does not make a
         # clearly named reagent an unknown product.  Only the ERP name (or an
         # explicit name-rule flag) can establish this business category.
-        identity_label = str(reagent_info.get("reagent_name") or reagent_info.get("name") or "")
+        label = identity_label(reagent_info.get("reagent_name") or reagent_info.get("name") or "")
         ordinary_match = matches.get(NORMAL_CATEGORY)
-        amino_acid_hit = ordinary_match and "BUS-NOR-AMINO-ACID-001" in ordinary_match.rule_ids
-        if (self._looks_unknown(self._normalize_text(identity_label)) or reagent_info.get("unknown_name_rule")) and not amino_acid_hit:
+        family_hit = ordinary_match and known_family_rule(label) in ordinary_match.rule_ids
+        if family_hit:
+            matches.pop(UNKNOWN_CATEGORY, None)
+        elif self._looks_unknown(self._normalize_text(label)) or reagent_info.get("unknown_name_rule"):
             # A broad biological/medicine family regex must not turn an
             # explicitly unknown sample into an identified Ordinary product.
             matches.pop(NORMAL_CATEGORY, None)
@@ -486,7 +545,7 @@ class RuleEngine:
         # still work for callers without the evidence-completeness flag.
         ordinary_match = matches.get(NORMAL_CATEGORY)
         named_ordinary_fallback = ordinary_match and NAMED_ORDINARY_RULES.intersection(ordinary_match.rule_ids)
-        if not self._ordinary_auto_allowed(reagent_info) and not named_ordinary_fallback:
+        if not self._ordinary_auto_allowed(reagent_info) and not named_ordinary_fallback and not family_hit:
             matches.pop(NORMAL_CATEGORY, None)
 
         # H317 (skin sensitisation) and H335 (respiratory irritation) remain in
@@ -782,6 +841,9 @@ class RuleEngine:
             alias = self.aliases.get(normalized)
             if not alias:
                 continue
+            cas = str(reagent_info.get("cas") or reagent_info.get("cas_no") or "").strip()
+            if cas not in {"", "-", "—"} and alias.get("cas") and cas != alias["cas"]:
+                enriched["alias_cas_conflict"] = True
             if alias.get("standard_name"):
                 enriched["standard_name"] = alias["standard_name"]
             if alias.get("cas") and not enriched.get("cas"):
@@ -842,10 +904,40 @@ class RuleEngine:
                 hits.append(keyword)
         return hits
 
+    @staticmethod
+    def _example_name(reagent_info: dict[str, Any]) -> str:
+        name = str(reagent_info.get("reagent_name") or reagent_info.get("name") or "")
+        return re.sub(r"\s+", "", name.translate(str.maketrans("（）－", "()-"))).lower()
+
     def _structured_rule_hits(self, rule: Rule, reagent_info: dict[str, Any]) -> list[str]:
+        if rule.rule_id in NAME_EXAMPLES:
+            _, example, pattern = NAME_EXAMPLES[rule.rule_id]
+            name = self._example_name(reagent_info)
+            if reagent_info.get("is_mixture") or not pattern.fullmatch(name):
+                return []
+            return [f"{rule.rule_id}:名称匹配规则范例 {example}"]
+        if rule.rule_id == "LEGACY-ODO-0055" and not reagent_info.get("is_mixture"):
+            name = str(reagent_info.get("reagent_name") or reagent_info.get("name") or "").strip()
+            if CYCLIC_THIOETHER.fullmatch(name):
+                return [f"{rule.rule_id}:环状硫醚"]
+        if rule.rule_id == ANILINE_RULE:
+            name = str(reagent_info.get("reagent_name") or reagent_info.get("name")
+                       or reagent_info.get("chemical_name") or "").strip().lower()
+            if (reagent_info.get("is_mixture") or self._looks_unknown(self._normalize_text(name))
+                    or re.search(r"聚|树脂|溶液|混合|标准液|试纸|废液|空瓶|不含|无苯胺|非苯胺|未知|疑似|[%％/+、;；]"
+                                 r"|poly|solution|mixture|free|resin|(?:^|n[-－]?)(?:乙酰|苯甲酰|acetyl|benzoyl)", name)):
+                return []
+            # Strip a trailing synonym only when the primary name itself matches.
+            primary = re.sub(r"[（(][^（）()]*[）)]$", "", name).strip()
+            if (re.search(rule.explanation_keywords[0], primary)
+                    or re.fullmatch(r"(?:邻|间|对|[234]-)氨基三氟甲苯|[234]-aminobenzotrifluoride", primary)):
+                return [f"{ANILINE_RULE}:苯胺类临时口径"]
+            return []
         if rule.rule_id in NAMED_ORDINARY_RULES:
             raw_name = next((reagent_info[key] for key in ("reagent_name", "name", "chemical_name")
                              if reagent_info.get(key)), "")
+            from reagent_name_rules import identity_label
+            raw_name = identity_label(raw_name)
             if reagent_info.get("is_mixture") and rule.rule_id != "BUS-NOR-AMINO-ACID-001":
                 return []
             return [f"{rule.rule_id}:名称"] if any(
@@ -894,7 +986,24 @@ class RuleEngine:
         for pattern in rule.explanation_keywords:
             normalized = RuleEngine._normalize_text(pattern)
             match_type = rule.match_type or "keyword"
-            if rule.rule_id == "LEGACY-REA-0031" and normalized == "自燃":
+            if rule.rule_id == "LEGACY-REA-0032" and normalized == "与水反应":
+                # Only affirmative statements in the configured fields. Keep the
+                # actual SDS wording in the audit, including equivalent codes.
+                raw = RuleEngine._raw_scoped_text(reagent_info, rule.field_scope)
+                matched = False
+                for clause in re.split(r"[\n。；;.!?！？]", raw):
+                    if re.search(r"不|未|无|否认|排除|未知|没有|\b(?:no|not|without|never|unknown|none)\b", clause, re.I):
+                        continue
+                    hit = re.search(
+                        r"(?:与|遇|接触)水(?:时)?(?:会|可|能)?(?:发生)?(?:剧烈|猛烈)?反应"
+                        r"|\breacts\s+violently\s+with\s+water\b|\b(?:EUH\s*014|H\s*261)\b",
+                        clause, re.I,
+                    )
+                    if hit:
+                        pattern = hit.group()
+                        matched = True
+                        break
+            elif rule.rule_id == "LEGACY-REA-0031" and normalized == "自燃":
                 # SDS property headings and truncated column labels are not assertions.
                 raw = RuleEngine._raw_scoped_text(reagent_info, rule.field_scope)
                 matched = self._spontaneous_ignition_statement(raw)
@@ -1125,30 +1234,48 @@ class RuleEngine:
         values: list[tuple[float, str, str]] = []
         normalized = str(text or "").replace("μ", "u").replace("µ", "u")
         pattern = re.compile(r"(?<![\d.,])([1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
-                             r"(?![\d.,])\s*(ppm|mg\s*/\s*l)", flags=re.I)
-        for match in pattern.finditer(normalized):
-            start = max(0, match.start() - 80)
-            end = min(len(normalized), match.end() + 80)
-            context = normalized[start:end].lower()
-            if not any(marker in context for marker in ("lc50", "吸入", "inhalation")):
-                continue
-            unit = re.sub(r"\s+", "", match.group(2).lower())
-            values.append((float(match.group(1).replace(",", "")), unit, context))
+                             r"(?![\d.,])\s*(ppm|mg\s*/\s*(?:l|m[³3]))(?![a-z])", flags=re.I)
+        for clause in re.split(r"[;；。\n]|(?=ld\s*50|lclo|ldlo)", normalized, flags=re.I):
+            context = clause.lower()
+            for endpoint in re.finditer(r"lc\s*50.*?(?=lc\s*50|$)", context):
+                segment = endpoint.group()
+                if re.search(r"斑马鱼|鱼类|水蚤|藻类|青鳉|鱼毒|fish|daphnia|algae|aquatic", segment):
+                    continue
+                match = pattern.search(segment, 4)
+                if not match:
+                    continue
+                unit = re.sub(r"\s+", "", match.group(2))
+                value = float(match.group(1).replace(",", ""))
+                if unit in {"mg/m3", "mg/m³"}:
+                    value, unit = value / 1000, "mg/l"
+                if endpoint.start() and not re.search(r"lc\s*50|lclo|ldlo|ld\s*50", context[:endpoint.start()]):
+                    segment = context[max(0, endpoint.start()-32):endpoint.start()] + segment
+                values.append((value, unit, segment))
         return values
 
     @staticmethod
     def inhalation_evidence_issue(reagent_info: dict[str, Any]) -> str:
-        normalized = RuleEngine._raw_reagent_text(reagent_info).lower().replace("μ", "u").replace("µ", "u")
-        if not re.search(r"(?:lc\s*50|吸入).{0,80}\d+(?:\.\d+)?\s*(?:ppm|mg\s*/\s*l)", normalized, flags=re.I):
-            return ""
-        has_phase = any(word in normalized for word in ("气体", "蒸气", "蒸汽", "粉尘", "烟雾", "gas", "vapor", "vapour", "dust", "mist"))
-        has_duration = bool(re.search(r"\b\d+(?:\.\d+)?\s*(?:h|hr|hrs|hour|hours)\b|\d+(?:\.\d+)?\s*小时", normalized, flags=re.I))
+        text = RuleEngine._raw_reagent_text(reagent_info)
+        samples = RuleEngine._inhalation_toxicity_values(text)
+        has_phase = all(any(word in context for word in ("气体", "蒸气", "蒸汽", "粉尘", "烟雾", "gas", "vapor", "vapour", "dust", "mist"))
+                        for _, _, context in samples)
+        has_duration = all(re.search(r"\d+(?:\.\d+)?\s*(?:hours?|hrs?|h)\b|\d+(?:\.\d+)?\s*小时", context)
+                           for _, _, context in samples)
         missing = []
         if not has_phase:
             missing.append("缺少气体/蒸气/粉尘雾滴相态")
         if not has_duration:
             missing.append("缺少暴露时长")
         return "、".join(missing)
+
+    @staticmethod
+    def dose_range_issue(text: str) -> str:
+        for clause in re.split(r"[;；。\n]", text):
+            if re.search(r"ld\s*50|半数致死量", clause, re.I) and DOSE_BOUND.search(clause):
+                return "LD50 仅提供上下限之一，须核实是否跨越毒性阈值，不能采用边界值。"
+            if re.search(r"ld\s*50", clause, re.I) and DOSE_RANGE.search(clause):
+                return "LD50 为区间，须核实各途径及阈值，不能采用单个端点。"
+        return ""
 
     @staticmethod
     def _keyword_matches_normalized_text(normalized_keyword: str, normalized_text: str) -> bool:
@@ -2038,7 +2165,10 @@ class RuleEngine:
             "\u50ac\u5316",
             "\u4eba\u5de5",
         )
-        return any(RuleEngine._normalize_text(token) in name_text for token in tokens)
+        raw = " ".join(str(reagent_info.get(k) or "") for k in
+                       ("name", "reagent_name", "chemical_name", "standard_name", "cleaned_name", "english_name"))
+        return any(token != "icp" and RuleEngine._normalize_text(token) in name_text for token in tokens) or bool(
+            re.search(r"(?<![a-z])icp(?![a-z])", raw, re.I))
 
     @staticmethod
     def _is_enzyme_or_culture_normal_name(reagent_info: dict[str, Any]) -> bool:
@@ -2236,7 +2366,8 @@ class RuleEngine:
             "三氟甲磺酸", "高氯酸", "氯磺酸", "氟磺酸", "甲磺酸", "高碘酸", "碳硼烷酸",
             "盐酸", "硝酸", "硫酸", "磷酸", "氢氟酸", "氢溴酸", "氢碘酸", "乙酸", "甲酸", "草酸",
         )
-        cation_pattern = "|".join(re.escape(value) for value in cations)
+        # 氨基 is a substituent, not an ammonium counterion.
+        cation_pattern = "|".join(r"氨(?!基)" if value == "氨" else re.escape(value) for value in cations)
         acid_pattern = "|".join(re.escape(value) for value in acid_roots)
         if re.search(rf"(?:{acid_pattern}).{{0,12}}(?:{cation_pattern})(?:盐)?", name_text):
             return True
@@ -2350,6 +2481,8 @@ class RuleEngine:
             value = reagent_info.get(key)
             if value:
                 name_values.append(str(value))
+        if reagent_info.get("matched_alias") and reagent_info.get("standard_name"):
+            name_values.append(str(reagent_info["standard_name"]))
         normalized_names = {RuleEngine._normalize_text(value) for value in name_values}
         hits = []
         for keyword in keywords:
@@ -2408,6 +2541,12 @@ class RuleEngine:
     def _toxicity_values(text: str) -> list[tuple[float, str, str]]:
         values: list[tuple[float, str, str]] = []
         normalized = text.replace("μ", "u").replace("µ", "u")
+        # Never read a range's upper bound as an exact dose, including reversed
+        # SDS columns ("98-162 mg/kg LD50 oral, 112-224 mg/kg LD50 skin").
+        if DOSE_BOUND.search(normalized):
+            return [dose for part in DOSE_BOUND.split(normalized) for dose in RuleEngine._toxicity_values(part)]
+        if DOSE_RANGE.search(normalized):
+            return [dose for part in DOSE_RANGE.split(normalized) for dose in RuleEngine._toxicity_values(part)]
         pattern = re.compile(r"(?<![\d.,])([1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
                              r"(?![\d.,])\s*(ug/kg|µg/kg|μg/kg|mg/kg|g/kg)", flags=re.I)
         endpoint_pattern = re.compile(
@@ -2446,8 +2585,19 @@ class RuleEngine:
             # Do not let an adjacent endpoint's route (for example, a later
             # subcutaneous LDLo) contaminate this LD50's route detection.
             context_end = min(next_endpoint_start, value_match.end() + 80)
-            own_prefix = normalized[context_start:value_match.end()].lower()
-            if any(RuleEngine._toxicity_route_flags(own_prefix)[:2]):
+            # Bind route labels inside this endpoint before considering nearby
+            # hazard statements. A dose qualifier can follow the unit even if
+            # the preceding SDS text already mentions oral or dermal toxicity.
+            qualifier = re.match(r"\s*[(（][^()（）;；。\n]*[)）]",
+                                 normalized[value_match.end():context_end])
+            dose_end = value_match.end() + (qualifier.end() if qualifier else 0)
+            local = normalized[endpoint.start():dose_end]
+            local_flags = RuleEngine._toxicity_route_flags(local)
+            own_prefix = normalized[context_start:value_match.end()]
+            if local_flags[3] or any(local_flags[:2]):
+                context_start = endpoint.start()
+                context_end = dose_end
+            elif any(RuleEngine._toxicity_route_flags(own_prefix)[:2]):
                 context_end = value_match.end()
             else:
                 boundary = re.search(r"[;；。\n]", normalized[value_match.end():context_end])

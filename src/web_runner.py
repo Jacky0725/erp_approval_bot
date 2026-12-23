@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -14,7 +15,7 @@ import traceback
 import hashlib
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator
 from collections.abc import Callable
@@ -717,10 +718,23 @@ class AutomationJobManager:
             except Exception:
                 result_context["approval"] = {}
                 result_context["review_queue"] = {}
+            finished_at = datetime.now().isoformat(timespec="seconds")
+            task = result_context.get("control") or {}
+            actor = task.get("actor") or {}
+            if (action in {"suggestions", "workbuddy_loop"} and task.get("task_id")
+                    and actor.get("source") == "dingtalk" and actor.get("conversation_type") == "2"
+                    and actor.get("conversation_id")):
+                try:
+                    TaskControl(self.root_dir).record_details(task["task_id"], readonly_results={
+                        **(task.get("details", {}).get("readonly_results") or {}),
+                        "finished_at": finished_at,
+                    })
+                except Exception:
+                    import logging
+                    logging.getLogger(__name__).warning("Could not save read-only approval summary")
             with self._lock:
                 self.running = False
-                self.finished_at = datetime.now().isoformat(timespec="seconds")
-                finished_at = self.finished_at
+                self.finished_at = finished_at
                 self.success = success
                 self.error = error
                 self._persist_state()
@@ -856,6 +870,7 @@ class AutomationJobManager:
 
     def _run_worker_process(self, action: str, options: dict[str, str], writer: LineBufferWriter) -> int:
         env = os.environ.copy()
+        env.pop("WORKBUDDY_MANUAL_ROWS", None)
         overrides = self._env_overrides(options)
         for key, value in overrides.items():
             if value == "":
@@ -1018,6 +1033,7 @@ class AutomationJobManager:
             "APPROVAL_WRITE_BATCH_SIZE",
             "WORKBUDDY_BATCH_SIZE",
             "WORKBUDDY_REJUDGMENT_REQUEST_ID",
+            "WORKBUDDY_MANUAL_ROWS",
             "WORKBUDDY_AUTO_PASS",
             "WORKBUDDY_RESULT_TIMEOUT_SECONDS",
             "WORKBUDDY_CANARY_BATCH",
@@ -2351,6 +2367,14 @@ def _update_workbuddy_headless_settings(settings: dict[str, Any], form: dict[str
             headless["model"] = validate_model_name(form.get("workbuddy_headless_model"), field_label="无头模型")
         except HeadlessError as error:
             raise ValueError(str(error)) from error
+    if form.get("workbuddy_max_workers"):
+        if form["workbuddy_max_workers"] not in {"1", "2", "3"}:
+            raise ValueError("并发批次数只能是 1、2 或 3。")
+        headless["max_workers"] = int(form["workbuddy_max_workers"])
+    if form.get("workbuddy_rules_mode"):
+        if form["workbuddy_rules_mode"] not in {"files", "inline", "fork"}:
+            raise ValueError("不支持的 CodeBuddy 规则加载方式。")
+        headless["rules_mode"] = form["workbuddy_rules_mode"]
     headless["enabled"] = enabled
     headless["auto_pass_enabled"] = auto_pass_enabled
     candidate = {**wb, "dispatch_mode": mode, "headless": headless}
@@ -2418,6 +2442,8 @@ def runtime_config_snapshot() -> dict[str, Any]:
         "workbuddy_headless_enabled": bool(headless_cfg.get("enabled", False)),
         "workbuddy_headless_auto_pass_enabled": workbuddy_headless_auto_pass_allowed(workbuddy_settings),
         "workbuddy_headless_model": str(headless_cfg.get("model") or ""),
+        "workbuddy_max_workers": int(headless_cfg.get("max_workers", 1)),
+        "workbuddy_rules_mode": str(headless_cfg.get("rules_mode", "files")),
         "workbuddy_headless_preflight_issue": _workbuddy_headless_preflight_safe(workbuddy_settings),
         "workbuddy_available": workbuddy_mode_enabled(workbuddy_settings),
         "workbuddy_executable": str(workbuddy_settings.get("executable") or ""),
@@ -2816,6 +2842,140 @@ def coerce_float(value: str, fallback: Any) -> float:
         return float(value)
     except (TypeError, ValueError):
         return float(fallback)
+
+
+def cockpit_metrics_summary(root_dir: Path = ROOT_DIR) -> dict[str, Any]:
+    """Read-only cached operational KPIs for the overview cockpit."""
+    today_dt = datetime.now().date()
+    days = [today_dt - timedelta(days=offset) for offset in range(14, -1, -1)]
+    trend_map: dict[str, dict[str, Any]] = {
+        day.isoformat(): {"iso": day.isoformat(), "date": day.strftime("%m-%d"), "approved": 0, "review": 0}
+        for day in days
+    }
+    today_iso = today_dt.isoformat()
+
+    memory_total = 0
+    memory_reusable = 0
+    memory_verified = 0
+    total_reuses = 0
+    today_count = 0
+    memory_categories: dict[str, int] = {}
+
+    settings = load_settings()
+    memory = ReagentMemory.from_settings(settings, root_dir)
+    memory_path = memory.path
+
+    def _load_memory_stats() -> dict[str, Any]:
+        stats = {
+            "memory_total": 0,
+            "memory_reusable": 0,
+            "memory_verified": 0,
+            "total_reuses": 0,
+            "today_count": 0,
+            "trend": {k: dict(v) for k, v in trend_map.items()},
+            "categories": {},
+        }
+        if not memory_path.exists():
+            return stats
+        try:
+            uri = f"file:{memory_path.resolve().as_posix()}?mode=ro"
+            with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+                row = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS total,
+                        SUM(CASE WHEN reusable = 1 AND conflict = 0 THEN 1 ELSE 0 END) AS reusable_cnt,
+                        SUM(CASE WHEN manual_verified = 1 THEN 1 ELSE 0 END) AS verified_cnt,
+                        SUM(CASE WHEN use_count > 0 THEN use_count ELSE 0 END) AS reuse_sum,
+                        SUM(CASE WHEN substr(updated_at, 1, 10) = ? OR substr(last_used_at, 1, 10) = ? THEN 1 ELSE 0 END) AS today_cnt
+                    FROM reagent_memory
+                    """,
+                    (today_iso, today_iso),
+                ).fetchone()
+                if row:
+                    stats["memory_total"] = int(row[0] or 0)
+                    stats["memory_reusable"] = int(row[1] or 0)
+                    stats["memory_verified"] = int(row[2] or 0)
+                    stats["total_reuses"] = int(row[3] or 0)
+                    stats["today_count"] = int(row[4] or 0)
+
+                min_day = days[0].isoformat()
+                for day_key, approved_cnt, review_cnt in conn.execute(
+                    """
+                    SELECT
+                        substr(updated_at, 1, 10) AS day_key,
+                        SUM(CASE WHEN need_manual_review = 0 THEN 1 ELSE 0 END) AS approved_cnt,
+                        SUM(CASE WHEN need_manual_review = 1 THEN 1 ELSE 0 END) AS review_cnt
+                    FROM reagent_memory
+                    WHERE substr(updated_at, 1, 10) >= ?
+                    GROUP BY day_key
+                    """,
+                    (min_day,),
+                ).fetchall():
+                    if day_key in stats["trend"]:
+                        stats["trend"][day_key]["approved"] = int(approved_cnt or 0)
+                        stats["trend"][day_key]["review"] = int(review_cnt or 0)
+
+                for cat, cnt in conn.execute(
+                    """
+                    SELECT final_category, COUNT(*)
+                    FROM reagent_memory
+                    WHERE final_category != ''
+                    GROUP BY final_category
+                    ORDER BY COUNT(*) DESC
+                    """
+                ).fetchall():
+                    stats["categories"][str(cat)] = int(cnt or 0)
+        except Exception:  # noqa: BLE001
+            return stats
+        return stats
+
+    if memory_path.exists():
+        cached = cached_file_payload(f"cockpit_memory:{today_iso}", memory_path, _load_memory_stats)
+    else:
+        cached = _load_memory_stats()
+
+    memory_total = int(cached.get("memory_total", 0))
+    memory_reusable = int(cached.get("memory_reusable", 0))
+    memory_verified = int(cached.get("memory_verified", 0))
+    total_reuses = int(cached.get("total_reuses", 0))
+    today_count = int(cached.get("today_count", 0))
+    memory_categories = dict(cached.get("categories") or {})
+    trend_15d = [dict(cached.get("trend", {}).get(day.isoformat(), trend_map[day.isoformat()])) for day in days]
+
+    approval = approval_summary(root_dir)
+    review_queue = review_queue_summary(root_dir)
+    status = manager.status(light=True)
+    summary = status.get("run_summary") or {}
+    write_success = int(summary.get("write_success") or summary.get("api_write_success") or 0)
+    write_failure = int(summary.get("write_failure") or summary.get("api_verify_failure") or 0)
+    write_total = write_success + write_failure
+    write_success_rate = round((write_success / write_total) * 100.0, 1) if write_total > 0 else None
+
+    total_processed = memory_total + total_reuses
+    reusable_rate = round((memory_reusable / memory_total) * 100.0, 1) if memory_total > 0 else 0.0
+    batch_categories = dict(approval.get("categories") or {})
+    category_source = "latest_batch" if batch_categories else "memory"
+    categories = batch_categories if batch_categories else memory_categories
+
+    return {
+        "total_processed": total_processed,
+        "memory_total": memory_total,
+        "memory_reusable": memory_reusable,
+        "memory_verified": memory_verified,
+        "total_reuses": total_reuses,
+        "today_count": today_count,
+        "reusable_rate": reusable_rate,
+        "pending_review": int(review_queue.get("pending") or 0),
+        "latest_batch_rows": int(approval.get("rows") or 0),
+        "write_success": write_success,
+        "write_failure": write_failure,
+        "write_success_rate": write_success_rate,
+        "trend_15d": trend_15d,
+        "trend_7d": trend_15d[-7:],
+        "categories": categories,
+        "category_source": category_source,
+    }
 
 
 manager = AutomationJobManager()

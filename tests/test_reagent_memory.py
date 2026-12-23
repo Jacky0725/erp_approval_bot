@@ -27,6 +27,29 @@ class ReagentMemoryTest(unittest.TestCase):
         )
         return tmp, memory
 
+    def test_reviewed_unknown_only_reuses_exact_category_without_new_facts(self):
+        from approval_flow import ApprovalFlowMixin
+        from reagent_memory import UNKNOWN_NAME_ONLY
+        tmp, memory = self.make_memory()
+        with tmp:
+            name = "Sample-A"
+            memory.add_record(raw_name=name, source="workbuddy:test:item", final_category="未知类",
+                              reason=UNKNOWN_NAME_ONLY, force_reusable=True)
+            bot = ApprovalFlowMixin()
+            bot.current_detail_list_number = lambda: "test"
+            for field in ("CAS号", "cas_code", "规格", "_formulation_spec", "desc", "type", "成分", "配方"):
+                self.assertIsNone(bot.lookup_reusable_memory(memory, raw_name=name, record={field: "新增资料"}))
+            self.assertIsNone(memory.lookup(raw_name=name, cas="64-17-5"))
+            self.assertIsNone(memory.lookup(raw_name=name.lower()))
+            self.assertIsNone(bot.lookup_reusable_memory(memory, raw_name=name, cas="64-17-5"))
+            row = bot.lookup_reusable_memory(memory, raw_name=name)
+            self.assertTrue(bot.memory_match_is_safe({"试剂名称": name}, row))
+            result = bot.reagent_memory_suggestion({"试剂名称": name}, row)
+            self.assertEqual(result["最终建议类别"], "未知类")
+            self.assertEqual(result["证据质量"], "category_only")
+            self.assertFalse(result.get("CAS号"))
+            self.assertIsNone(memory.lookup_verified_identity(raw_name=name))
+
     def test_lookup_reuses_high_confidence_exact_match(self) -> None:
         tmp, memory = self.make_memory()
         with tmp:

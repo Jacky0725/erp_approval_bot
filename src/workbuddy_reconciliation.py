@@ -102,6 +102,8 @@ def observe(client: Any, items: list[dict]) -> dict[str, dict]:
                 value["erp_category"] = str(prop[1])
         if parent:
             value.update(parent_id=parent["id"], parent_state=parent.get("state"))
+            if value["status"] == "identity_changed":
+                value["same_list"] = parent.get("name") == identity["试剂清单号"]
         result[item["key"]] = value
     return result
 

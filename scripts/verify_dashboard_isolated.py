@@ -31,7 +31,8 @@ def main() -> None:
     runtime = {key: "" for key in re.findall(r"runtime\.(\w+)", text)}
     runtime.update(app_dry_run="true", auto_pass="false", approval_write_mode="disabled",
                    erp_write_backend="web_ui", erp_api_discovery_status="disabled",
-                   workbuddy_accepted_batch_sizes=[20], workbuddy_desktop_enabled=False,
+                   workbuddy_max_workers=2, workbuddy_rules_mode="files",
+                   workbuddy_batch_size=50, workbuddy_accepted_batch_sizes=[20, 30, 50], workbuddy_desktop_enabled=False,
                    review_decision_options=[], llm_provider_options=[], app_version="synthetic-test")
     environment = Environment(loader=FileSystemLoader(templates), undefined=ChainableUndefined,
                               autoescape=select_autoescape(["html"]))
@@ -81,7 +82,14 @@ def main() -> None:
                     def route_request(route):
                         request = route.request
                         path = urlparse(request.url).path
-                        if request.method == "POST" and path == "/api/review/confirm" and page_id == "review":
+                        if request.method == "POST" and path == "/api/workbuddy/manual/refresh" and page_id == "review":
+                            state["wb_refreshed"] = True
+                            route.fulfill(json={"checked": 1, "rows": [], "unchecked": [], "categories": ["普通类"]})
+                        elif request.method == "POST" and path == "/api/workbuddy/rejudge_review" and page_id == "review":
+                            assert request.post_data_json == {"batch_id": "demo", "record_keys": ["demo1"], "reason": "核对标签"}
+                            state["wb_requested"] = True
+                            route.fulfill(json={"requested": True, "erp_written": False})
+                        elif request.method == "POST" and path == "/api/review/confirm" and page_id == "review":
                             assert request.post_data_json["review_key"] == review_rows[0]["review_key"]
                             assert request.post_data_json["final_category"] == "Demo category"
                             review_rows.pop(0)
@@ -115,6 +123,8 @@ def main() -> None:
                         elif request.method == "POST" and path == "/api/memory/delete_non_reusable" and page_id == "memory":
                             state["memory_bulk_deleted"] = True
                             route.fulfill(json={"deleted": 1, "backup": "test.sqlite"})
+                        elif request.method == "GET" and path == "/api/settings/codebuddy_global_model" and page_id == "settings":
+                            route.fulfill(json={"model": "demo", "supported_models": ["demo"]})
                         elif request.method == "POST" and path == "/api/settings" and page_id == "settings":
                             route.fulfill(status=422, json={"detail": [
                                 {"loc": ["body", "erp_url"], "msg": "Demo validation error"},
@@ -137,6 +147,7 @@ def main() -> None:
                         elif path.startswith("/static/"):
                             filename = path.removeprefix("/static/")
                             content_types = {"dashboard.js": "text/javascript", "dashboard.css": "text/css",
+                                             "cryo-glass.css": "text/css", "js/cockpit.js": "text/javascript",
                                              "reagent-logo.svg": "image/svg+xml",
                                              "js/theme-init.js": "text/javascript",
                                              "js/ui-shell.js": "text/javascript"}
@@ -146,6 +157,10 @@ def main() -> None:
                             else:
                                 route.fulfill(path=str(root / "src/static" / filename),
                                               content_type=content_types[filename])
+                        elif path == "/api/cockpit_metrics" and page_id == "overview":
+                            trend = [{"date": f"12-{day:02}", "approved": day * 10, "review": day % 3}
+                                     for day in range(7, 22)]
+                            route.fulfill(json={"trend_15d": trend, "trend_7d": trend[-7:]})
                         elif path == "/api/status":
                             if state["fail"]:
                                 route.fulfill(content_type="application/json", body="invalid JSON")
@@ -159,6 +174,12 @@ def main() -> None:
                                 "can_clear": True, "review_issue": "旧批次可能已有结果或写入记录，不能直接恢复或作废。",
                             }]
                             route.fulfill(json={"tasks": tasks if page_id == "run" else []})
+                        elif path == "/api/workbuddy/manual" and state.get("wb_requested"):
+                            route.fulfill(json={"rows": [], "queued": 1, "unchecked": [], "categories": ["普通类"]})
+                        elif path == "/api/workbuddy/manual":
+                            route.fulfill(json={"write_enabled": True, "unchecked": [], "rows": [{"batch": "demo", "key": "demo1", "seq": "1",
+                                "number": "DEMO001", "name": "示例试剂", "reason": "待确认类别",
+                                "model": "普通类", "local": "需人工复核"}], "categories": ["普通类"]})
                         elif path == "/api/review_queue":
                             route.fulfill(json={**queue, "exists": True, "rows": 10, "preview": review_rows,
                                                 "pending": len(review_rows), "list_numbers": ["DEMO001"]})
@@ -212,17 +233,27 @@ def main() -> None:
                     context.route("**/*", route_request)
                     page.goto("http://127.0.0.1:8769" + definition["path"])
                     page.wait_for_function("document.querySelector('#runBadge').textContent === '空闲'")
-                    page.wait_for_function("document.querySelector('.brand-mark').naturalWidth > 0")
-                    assert page.locator(".sidebar a").count() == len(pages)
+                    page.wait_for_function("document.querySelector('.brand-orb svg use').getBBox().width > 0")
+                    assert page.locator(".sidebar nav a").evaluate_all("links => links.map(a => a.pathname)") == [
+                        "/", "/run", "/suggestions", "/memory", "/settings"]
                     if page_id == "overview":
-                        if width > 960:
-                            page.locator("#sidebarToggle").click()
-                            assert page.locator(".brand-mark").is_visible()
-                            page.locator("#sidebarToggle").click()
-                        else:
-                            assert not page.locator("#sidebarToggle").is_visible()
-                            assert all(link.is_visible() for link in page.locator(".sidebar a").all())
+                        chart = page.get_by_role("img", name="近15日审批吞吐趋势")
+                        chart.locator(".trend-dot").last.wait_for()
+                        assert chart.locator(".trend-dot").count() == 15
+                        assert chart.locator(".trend-hit").count() == 15
+                        dates = chart.locator('text[text-anchor="middle"]')
+                        assert dates.first.text_content() == "12-07" and dates.last.text_content() == "12-21"
+                        assert dates.evaluate_all("""nodes => nodes.every((node, i) =>
+                            !i || nodes[i-1].getBoundingClientRect().right < node.getBoundingClientRect().left)""")
+                        chart.screenshot(path=str(args.output / f"trend-{width}.png"))
+                        page.locator("#sidebarToggle").click()
+                        page.locator(".sidebar").wait_for(state="hidden", timeout=2000)
+                        assert page.locator("#sidebarToggle").get_attribute("aria-expanded") == "false"
+                        page.locator("#sidebarToggle").click()
+                        page.locator(".brand-orb").wait_for(state="visible", timeout=2000)
+                        assert all(link.is_visible() for link in page.locator(".sidebar nav a").all())
                     if page_id == "run":
+                        assert page.locator('select[name="workbuddy_batch_size"]').input_value() == "50"
                         clear = page.get_by_role("button", name="清除任务状态", exact=True)
                         clear.wait_for()
                         page.screenshot(path=str(args.output / f"task-clear-{width}.png"), full_page=True)
@@ -253,6 +284,34 @@ def main() -> None:
                         page.wait_for_function("document.querySelector('#runLaunchFeedback').textContent.includes('已启动')")
                         assert state["launched"] == 1
                     if page_id == "review":
+                        page.locator('a[href="#wbManual"]').click()
+                        assert page.locator("#wbSave").is_disabled()
+                        page.locator("#wbManualRows input").check()
+                        assert page.locator("#wbRejudge").is_enabled()
+                        assert page.locator("#wbSave").is_disabled()
+                        page.locator("#wbManualRows select").select_option("普通类")
+                        assert page.locator("#wbSave").is_enabled()
+                        assert page.locator("#wbLibrary").is_enabled()
+                        status["running"] = True
+                        page.evaluate("refreshStatus()")
+                        page.wait_for_function("document.querySelector('#wbHint').textContent.includes('任务运行中')")
+                        assert page.locator("#wbSave").is_disabled() and page.locator("#wbRejudge").is_disabled()
+                        assert page.locator("#wbRefresh").is_enabled()
+                        status["running"] = False
+                        page.evaluate("refreshStatus()")
+                        page.wait_for_function("!document.querySelector('#wbSave').disabled")
+                        page.screenshot(path=str(args.output / f"wb-manual-{width}.png"), full_page=True)
+                        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+                        page.once("dialog", lambda dialog: dialog.accept("核对标签"))
+                        page.locator("#wbRejudge").click()
+                        page.wait_for_function("document.querySelector('#wbHint').textContent.includes('已申请复判')")
+                        assert state.get("wb_requested")
+                        page.locator("#wbRefresh").click()
+                        page.wait_for_function("document.querySelector('#wbHint').textContent.includes('已回查 1 条')")
+                        assert state.get("wb_refreshed") and page.locator("#wbTabCount").inner_text() == "0"
+                        assert not page.locator("#wbTable").is_visible()
+                        assert page.locator("#wbRejudge").is_disabled()
+                        page.locator("#wbManual > summary").click()
                         page.locator(".review-select-record").first.wait_for()
                         assert page.locator(".review-table-wrap").evaluate("(el) => el.scrollWidth <= el.clientWidth + 1")
                         if width < 680:
@@ -356,6 +415,8 @@ def main() -> None:
                         assert page.locator("tbody tr").first.evaluate(
                             "(row) => [...row.cells].filter(c => c.offsetWidth).every(c => c.offsetWidth >= 40)")
                     if page_id == "settings":
+                        assert page.locator('select[name="workbuddy_max_workers"]').input_value() == "2"
+                        assert page.locator('select[name="workbuddy_rules_mode"]').input_value() == "files"
                         page.locator('[data-settings-tab="integration"]').click()
                         assert page.locator("#settingsMaintenance").is_visible()
                         page.locator('[data-settings-tab="maintenance"]').click()
@@ -368,10 +429,11 @@ def main() -> None:
                         assert page.locator('input[name="erp_url"]').get_attribute("aria-invalid") == "true"
                     page.screenshot(path=str(args.output / f"{page_id}-{width}.png"), full_page=True)
                     page.locator("#themeToggle").click()
-                    assert page.locator('meta[name="color-scheme"]').get_attribute("content") == "dark"
+                    assert page.locator('meta[name="color-scheme"]').get_attribute("content") == "light"
                     assert not page.evaluate("document.documentElement.scrollWidth > innerWidth")
-                    page.screenshot(path=str(args.output / f"{page_id}-{width}-dark.png"), full_page=True)
+                    page.screenshot(path=str(args.output / f"{page_id}-{width}-light.png"), full_page=True)
                     page.locator("#themeToggle").click()
+                    assert page.locator('meta[name="color-scheme"]').get_attribute("content") == "dark"
                     if page_id == "overview":
                         page.locator("#dataHealthPanel > summary").click()
                         page.locator("#dataHealthPanel").screenshot(path=str(args.output / f"health-{width}.png"))

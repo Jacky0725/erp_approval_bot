@@ -144,6 +144,52 @@ def source_cas(source: dict) -> str:
     return values[0] if len(values) == 1 else ""
 
 
+_HYDRATE_COUNTS = {
+    **dict(zip(("一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一", "十二"), range(1, 13))),
+    **dict(zip(("mono", "di", "tri", "tetra", "penta", "hexa", "hepta", "octa", "nona", "deca"), range(1, 11))),
+}
+_HYDRATE_NAME = re.compile(
+    r"(?P<chinese>十二|十一|[一二三四五六七八九十]|\d+)\s*水合"
+    r"|^\s*(?P<prefix>十二|十一|[一二三四五六七八九十]|\d+)\s*水(?=[\u4e00-\u9fff])"
+    r"|(?P<suffix>十二|十一|[一二三四五六七八九十]|\d+)\s*水(?=\s*(?:[)）]|$))"
+    r"|(?<![a-z])(?P<english>mono|di|tri|tetra|penta|hexa|hepta|octa|nona|deca)hydrate\b"
+    r"|[·・∙⋅•.]\s*(?P<formula>\d*)\s*h2o\b",
+    re.I,
+)
+
+
+def hydrate_form(value: str) -> int | str | None:
+    name = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    counts = set()
+    for hit in _HYDRATE_NAME.finditer(name):
+        token = next(v for v in hit.groups() if v is not None)
+        counts.add(_HYDRATE_COUNTS[token] if token in _HYDRATE_COUNTS else int(token or "1"))
+    if re.search(r"无水|\banhydrous\b", name):
+        counts.add(0)
+    if counts:
+        return next(iter(counts)) if len(counts) == 1 else "ambiguous"
+    return "hydrate" if re.search(r"水合|(?<![a-z])hydrated?\b", name) else None
+
+
+def same_hydrate_sources(index: list[dict], name: str, cas: str) -> list[dict]:
+    """Exclude related forms from evidence about the form named by ERP."""
+    form = hydrate_form(name)
+    if form is None:
+        return index
+    if form == "ambiguous":
+        return []
+    from reagent_identity import ReagentIdentityResolver
+    valid_cas = ReagentIdentityResolver.is_valid_cas(cas)
+    matched = []
+    for source in index:
+        source_form = hydrate_form(source.get("title", ""))
+        if source_form == form and (form != "hydrate" or valid_cas and source_cas(source) == cas):
+            matched.append(source)
+        elif source_form in {None, "hydrate"} and valid_cas and source_cas(source) == cas:
+            matched.append(source)
+    return matched
+
+
 def _identity_name_match(source: dict, name: str) -> bool:
     # Do not bind ethanol to phenylethanol, or a solvent mentioned under uses
     # to the product that owns the page's CAS.
@@ -235,6 +281,24 @@ def bind_mixture_components(assessment: dict, record: dict, index: list[dict]) -
     if not (2 <= len(candidates) <= 6) or len(unique_cas) != len(candidates):
         return a, "mixture_components_unbound"
 
+    # A shared SDS documents the formulation, not separate pure products.
+    # Keep its composition receipt separate from single-CAS rule extraction.
+    if raw_components and isinstance(raw_components, list):
+        pages = [resolve_source(index, entry) for entry in raw_components]
+        if all(len(page) == 1 and page[0] is pages[0][0] for page in pages):
+            sheet = pages[0][0]
+            section = re.search(
+                r"section\s*3\s*:\s*composition\b(.*?)section\s*4\s*:",
+                sheet["text"], re.I | re.S,
+            )
+            if (section and "mixture" in section[1].lower()
+                    and set(sheet.get("cas_numbers", [])) == unique_cas
+                    and all(cas in section[1] for cas in unique_cas)):
+                a.update(source_url=sheet["url"], source_id=sheet["source_id"],
+                         status="unavailable", verification_basis="insufficient",
+                         reason="同一成品SDS已列出全部申报组分CAS，需核对实际配方及成品危险性。")
+                return a, "shared_formulation_sds"
+
     bound_components = []
     for comp in candidates:
         cas = comp["verified_cas"]
@@ -285,7 +349,7 @@ def bind_identity(assessment: dict, record: dict, local: dict | None, index: lis
         return a, "verified_local"
     if not local and a.get("status") == "verified" and a.get("searched") is True:
         mixed, mixed_why = bind_mixture_components(a, record, index)
-        if mixed_why == "mixture_component_receipts":
+        if mixed_why in {"mixture_component_receipts", "shared_formulation_sds"}:
             return mixed, mixed_why
     from workbuddy_identity import identity_query_name
     from reagent_identity import ReagentIdentityResolver
@@ -351,7 +415,7 @@ def locate(source: dict, fragment: str) -> dict | None:
 def rule_atoms(source: dict) -> list[dict]:
     text = source["text"]
     atoms = []
-    for m in re.finditer(r"(?<![A-Za-z0-9])H\s*\d{3}(?![A-Za-z0-9])|(?<![A-Za-z0-9])R\s*\d{1,2}(?:\s*/\s*\d{1,2})*(?![A-Za-z0-9])", text, re.I):
+    for m in re.finditer(r"(?<![A-Za-z0-9])(?:H\s*\d{3}|EUH\s*014)(?![A-Za-z0-9])|(?<![A-Za-z0-9])R\s*\d{1,2}(?:\s*/\s*\d{1,2})*(?![A-Za-z0-9])", text, re.I):
         context = text[max(0,m.start()-35):min(len(text),m.end()+25)]
         if re.search(r"(?:不含|不适用|不包括|not\s+(?:applicable|classified)|without)\s*[:：]?\s*"+re.escape(m[0]), context, re.I):
             continue
@@ -359,8 +423,13 @@ def rule_atoms(source: dict) -> list[dict]:
             continue
         if re.match(r"(?i)\s*[:：]?\s*(?:不适用|not\s+(?:applicable|assigned))",text[m.end():m.end()+30]):
             continue
-        atoms.append({"source_id":source["source_id"],"source_url":source["url"],"quote":m[0],
-                      "start":m.start(),"end":m.end(),"basis":"source_code"})
+        end = m.end()
+        if re.fullmatch(r"R\s*14", m[0], re.I):
+            label = re.match(r"\s*[（(]\s*(?:遇|与)水(?:反应剧烈|剧烈反应)\s*[）)]", text[end:])
+            if label:
+                end += label.end()
+        atoms.append({"source_id":source["source_id"],"source_url":source["url"],"quote":text[m.start():end],
+                      "start":m.start(),"end":end,"basis":"source_code"})
     numeric = re.compile(r"(?i)(?:闪点|flash\s*point)\s*[:=约]?\s*[<>≤≥]?\s*-?\d+(?:\.\d+)?\s*(?:°C|℃|°F|℉)"
         r"|(?:LD50|LC50)(?:(?!LD50|LC50|LDLo|TDLo)[^;；。\n]){0,65}?"
         r"[<>≤≥]?\s*\d[\d,.]*\s*(?:ug/kg|mg/kg|g/kg|mg/L|mg/m3|ppm)")

@@ -51,9 +51,7 @@ def test_name_exceptions_reach_formal_rules_and_identity_gate_without_lookup(pre
 
 
 @pytest.mark.parametrize('record', [
-    # A recognised product family need not have a unique molecular identity;
-    # the explicit unknown label, rather than lack of a CAS, blocks this path.
-    {'试剂名称': '未知琼脂'}, {'试剂名称': '未知培养基'}, {'试剂名称': '乙醇'},
+    {'试剂名称': '未知样品（疑似琼脂）'}, {'试剂名称': '未知成分培养基'}, {'试剂名称': '乙醇'},
     {'试剂名称': '过期胰岛素', 'CAS号': '64-17-5'}, {'试剂名称': '肉汤琼脂含汞'},
 ])
 def test_unrelated_unknown_valid_cas_and_hazard_names_do_not_get_exemption(prepared, record):

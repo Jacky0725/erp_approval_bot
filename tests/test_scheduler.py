@@ -10,6 +10,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from scheduler import ApprovalScheduler, atomic_write_text, next_run_at, normalize_web_write_mode, scheduled_run_options, scheduler_config, workbuddy_preflight
 
 
+def test_idle_cleanup_waits_and_survives_restart(tmp_path):
+    results = iter([None, {"count": 2}])
+    runner = ApprovalScheduler(tmp_path, lambda: {}, FakeJobManager(), idle_cleanup=lambda: next(results))
+    runner._maintain_if_due()
+    assert not runner.last_cleanup
+    runner._maintain_if_due()
+    assert runner.last_cleanup["count"] == 2
+    restarted = ApprovalScheduler(tmp_path, lambda: {}, FakeJobManager(), idle_cleanup=lambda: next(results))
+    restarted._maintain_if_due()
+    assert restarted.last_cleanup["count"] == 2
+
+
 class FakeJobManager:
     def __init__(self) -> None:
         self.running = False

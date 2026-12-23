@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dingtalk_readonly import lookup as lookup_history, manual as project_manual, route as readonly_route
+
 import asyncio
 import contextlib
 import json
@@ -145,6 +147,8 @@ def help_text() -> str:
             "- 帮助",
             "- 停止审批 [任务编号]；确认停止 <确认码>",
             "- 取消：放弃待确认操作；清空对话：清除上下文",
+            "- 项目手册 [主题]：查询已审核的操作与流程说明",
+            "- 查任务 <任务编号>；查清单 <清单号>；查未通过原因 <清单号>（仅原启动群）",
         ]
     )
 
@@ -189,6 +193,11 @@ class DingTalkCommandService:
         sender = str(data.get("senderStaffId") or data.get("senderId") or "")
         message_id = str(data.get("msgId") or "")
         text = extract_message_text(data)
+        actor = {"source": "dingtalk", "corp_id": str(data.get("senderCorpId") or data.get("chatbotCorpId") or dingtalk_stream_config(self.settings_loader()).get("corp_id") or ""),
+                 "user_id": sender, "conversation_id": conversation, "conversation_type": str(data.get("conversationType") or "")}
+        readonly = self.readonly_reply(text, actor)
+        if readonly is not None:
+            return readonly
         effectful = parse_stream_command(text).kind == COMMAND_RUN or bool(re.fullmatch(r"确认(?:停止)?\s+[0-9a-fA-F]{6}", normalize_command_text(text)))
         if self.state and effectful and (not conversation or not message_id):
             return "消息缺少可靠标识，本次未执行审批；请在钉钉中重新发送。"
@@ -214,8 +223,6 @@ class DingTalkCommandService:
                     self._deliveries.popitem(last=False)
         try:
             target = stream_binding_from_message(data) if str(data.get("conversationType")) == "2" else None
-            actor = {"source": "dingtalk", "corp_id": str(data.get("senderCorpId") or data.get("chatbotCorpId") or dingtalk_stream_config(self.settings_loader()).get("corp_id") or ""),
-                     "user_id": sender, "conversation_id": conversation, "conversation_type": str(data.get("conversationType") or "")}
             response = self.handle_text(text, session_key=(conversation, sender), notification_target=target, actor=actor)
         except Exception:
             response = "消息处理异常，请使用“状态”核对任务结果；不要重复执行审批。"
@@ -229,8 +236,25 @@ class DingTalkCommandService:
                     self._audit((conversation, sender), "dedup_completion_failed")
         return response
 
+    def readonly_reply(self, text: str, actor: dict[str, str]) -> str | None:
+        if parse_stream_command(text).kind != COMMAND_UNKNOWN:
+            return None
+        request = readonly_route(normalize_command_text(text))
+        if request is None:
+            return None
+        command, value = request
+        if command in {"项目手册", "查手册"}:
+            return project_manual(value)
+        try:
+            return lookup_history(self.task_control, actor, command, value)
+        except (ValueError, TypeError, OverflowError, AttributeError):
+            return "本机历史记录暂不可查询。"
+
     def handle_text(self, text: str, *, session_key: tuple[str, str] = ("", ""),
                     notification_target: dict[str, Any] | None = None, actor: dict[str, str] | None = None) -> str:
+        readonly = self.readonly_reply(text, actor or {})
+        if readonly is not None:
+            return readonly
         command = parse_stream_command(text)
         cleaned = normalize_command_text(text)
         stop = re.fullmatch(r"停止审批(?:\s+([0-9a-fA-F]{12}|[0-9a-fA-F]{32}))?", cleaned)
@@ -365,8 +389,8 @@ class DingTalkCommandService:
                         response = self.propose_approval(key, number, pipeline, notification_target=notification_target, actor=actor)
             elif intent == "chat":
                 reply = str(result.get("reply") or "请说明你要查询状态、执行审批还是了解操作。").strip()[:1200]
-                response = "对话回复（未执行任务）：\n" + reply if not contains_secret(reply) else "回复包含疑似敏感信息，已拦截，本次未执行。"
                 remember = not contains_secret(reply)
+                response = reply if remember else "回复包含疑似敏感信息，已拦截，本次未执行。"
             else:
                 response = "无法识别请求，本次未执行；请使用“帮助”查看指令。"
             self._audit(key, "natural_language", intent=intent)

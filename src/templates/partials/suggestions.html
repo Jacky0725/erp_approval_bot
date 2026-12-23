@@ -1,3 +1,12 @@
+    <div class="triage-toolbar" role="navigation" aria-label="核验中心分段切换">
+      <div class="seg-tabs">
+        <a class="seg-tab active" href="/suggestions" aria-current="page">审批建议 <span class="seg-count">{{ approval.rows|default(0) }}</span></a>
+        <a class="seg-tab" href="/review">人工复核</a>
+        <a class="seg-tab" href="/review#wbManual">WorkBuddy 分类复核</a>
+      </div>
+      <span class="field-note">按 Esc 关闭证据抽屉，↑/↓ 切换记录</span>
+    </div>
+
     <div class="suggestions-workspace">
       <section class="panel suggestions-panel" id="suggestions">
         <div class="panel-title">
@@ -8,6 +17,20 @@
           <div id="categoryTags" class="tag-row"></div>
         </div>
         <div id="suggestionsCategoryBar" class="category-bar-wrap" hidden></div>
+        <div class="suggestions-filter-bar" aria-label="审批建议快速筛选">
+          <div class="suggestions-search-wrap">
+            <svg width="14" height="14" aria-hidden="true"><use href="#icon-search"/></svg>
+            <input id="suggestionSearchInput" type="search" placeholder="搜索试剂名称、CAS 号或来源…" aria-label="搜索审批建议">
+          </div>
+          <div class="suggestions-pill-filters" id="suggestionFilterPills" role="group" aria-label="按类别筛选">
+            <button type="button" class="filter-pill-btn active" data-filter="all">全部</button>
+            <button type="button" class="filter-pill-btn" data-filter="高毒">高毒类</button>
+            <button type="button" class="filter-pill-btn" data-filter="发烟">发烟类</button>
+            <button type="button" class="filter-pill-btn" data-filter="易燃">易燃类</button>
+            <button type="button" class="filter-pill-btn" data-filter="腐蚀">腐蚀类</button>
+            <button type="button" class="filter-pill-btn" data-filter="review">待复核</button>
+          </div>
+        </div>
         <div class="table-wrap suggestion-table-wrap">
           <table class="suggestion-table">
             <thead>
@@ -18,13 +41,12 @@
                 <th>标准名称</th>
                 <th>查询来源</th>
                 <th>建议类别</th>
-                <th>置信度</th>
                 <th>复核</th>
               </tr>
             </thead>
             <tbody id="suggestionTable">
               <tr class="table-empty-row">
-                <td colspan="8">
+                <td colspan="7">
                   <div class="table-empty-state">
                     <svg class="empty-illustration" viewBox="0 0 84 60" aria-hidden="true">
                       <circle cx="38" cy="28" r="14" stroke="currentColor" stroke-width="1.8"/>

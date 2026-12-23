@@ -43,7 +43,7 @@ IDENTITY_INSTRUCTIONS = (
     "接口失败、模型超时、格式损坏或查询不可用不是未知类依据，保留人工复核；仅缺CAS且名称明确正常判定。"
     "未知类业务例外：模型已明确判未知类的记录无需身份核验、网页证据或补查；仍须合法回复结构及原记录精确对应。"
     "标签不清、标签模糊、标签腐烂、无法辨识、无标签等无法识别物质的名称直接未知类。"
-    "本地确定性例外：原始试剂名称明确包含‘未知’，或仅描述颜色、形态、物质大类且未指明具体物质时，直接输出未知类；"
+    "本地确定性例外：已确认且有正式族规则的物质仅品种、浓度或规格未知时优先执行族规则（如未知氨基酸）。其余原始试剂名称明确包含‘未知’，或仅描述颜色、形态、物质大类且未指明具体物质时，直接输出未知类；"
     "例如某种粉末、绿色固体、无色液体、有机物、某种盐类。镍粉、氯化钠固体、乙醇液体等具体物质不适用。"
     "无需网页核验或补查；status填input_only、searched=false、verification_basis=erp_input，"
     "注明名称规则依据，不宣称身份已核验。"
@@ -80,9 +80,19 @@ IDENTITY_INSTRUCTIONS = (
 )
 
 
-def verified_local_identity(root: Path, settings: dict[str, Any], record: dict[str, Any]) -> dict[str, Any] | None:
+def batch_identity_lookup(root: Path, settings: dict[str, Any], catalog=None):
+    """Read each local source once per batch, without stale process-wide identity data."""
+    from functools import partial
     path = root / (settings.get("paths") or {}).get("name_aliases_yaml", "config/name_aliases.yaml")
     data = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}) if path.exists() else {}
+    return partial(_match_identity, data, catalog if catalog is not None else load_catalog(root, settings))
+
+
+def verified_local_identity(root: Path, settings: dict[str, Any], record: dict[str, Any]) -> dict[str, Any] | None:
+    return batch_identity_lookup(root, settings)(record)
+
+
+def _match_identity(data: dict, catalog: dict, record: dict) -> dict[str, Any] | None:
     def normalize(value: Any) -> str:
         return re.sub(r"\s+", "", str(value or "")).casefold()
     normalized = identity_query_name(record.get("试剂名称", ""))
@@ -100,7 +110,6 @@ def verified_local_identity(root: Path, settings: dict[str, Any], record: dict[s
             continue
         return {**{key: entry.get(key) for key in ("standard_name", "english_name", "cas", "source_url", "drug_dictionary_match")},
                 "name_normalization": normalized}
-    catalog = load_catalog(root, settings)
     group = exact_identity(catalog, normalized["query_name"])
     if group and (not cas or cas == group["cas"]):
         return {**{key: group[key] for key in ("standard_name", "english_name", "cas", "source_url")},
@@ -126,15 +135,31 @@ def valid_mixture_components(components: Any) -> bool:
     return True
 
 
-def parse_identity_assessment(basis: str, *, require_source: bool = True) -> dict[str, Any] | None:
-    first = basis.strip().splitlines()[0] if basis.strip() else ""
-    if not first.startswith("身份核验："):
+def split_identity_assessment(basis: str) -> tuple[dict[str, Any], str] | None:
+    """Read the leading identity object and leave the explanation below it."""
+    prefix = "身份核验："
+    content = basis.lstrip()
+    if not content.startswith(prefix):
         return None
+    content = content[len(prefix):].lstrip()
     try:
-        result = json.loads(first.removeprefix("身份核验：").strip())
-    except (ValueError, TypeError):
+        result, end = json.JSONDecoder().raw_decode(content)
+    except ValueError:
+        return None
+    tail = content[end:]
+    if not isinstance(result, dict) or (tail and not tail[0].isspace()):
+        return None
+    return result, tail.lstrip()
+
+
+def parse_identity_assessment(basis: str, *, require_source: bool = True) -> dict[str, Any] | None:
+    if not basis.lstrip().startswith("身份核验："):
+        return None
+    parsed = split_identity_assessment(basis)
+    if parsed is None:
         return {"status": "invalid"}
-    if (not isinstance(result, dict) or result.get("status") not in {"verified", "ambiguous", "unresolved", "unavailable", "category_consensus", "input_only"}
+    result, _ = parsed
+    if (result.get("status") not in {"verified", "ambiguous", "unresolved", "unavailable", "category_consensus", "input_only"}
             or not isinstance(result.get("searched"), bool) or not isinstance(result.get("reason"), str)
             or not result["reason"].strip() or not isinstance(result.get("source_url"), str)
             or require_source and result["status"] == "verified" and not (valid_source_url(result["source_url"])
@@ -185,6 +210,14 @@ def identity_result_issue(record: dict[str, Any], category: str, basis: str,
     if assessment and assessment.get("status") == "unavailable":
         return f"可信资料查询未完成：{assessment['reason']}"
     if category == "未知类" and (assessment is None or assessment.get("status") != "invalid"):
+        if (not explicit_unknown_name_rule(record)
+                and re.search(r"试剂盒|试剂[-－]|裂解液|配方|混合液|复配|组分", str(record.get("试剂名称") or ""))):
+            reason = str((assessment or {}).get("reason") or "")
+            if (not assessment or re.search(r"超时|断网|无法联网|网络失败|查询失败|服务不可用", reason)
+                    or not (assessment.get("composition_status") == "unknown"
+                            or re.search(r"(?:成分|配方|组成|组分|身份).{0,15}(?:不明|不详|未知|不确定|缺失|无法确认)"
+                                         r"|(?:无法|不能|未能|缺少|缺乏).{0,20}(?:成分|配方|组成|组分|身份)", reason))):
+                return "配方试剂归未知类须明确说明身份或组成无法确认，不能仅因缺少数据或查询失败。"
         return ""  # Business classification, never a claim of verified chemical identity.
     if explicit_unknown_name_rule(record) and (assessment is None or assessment.get("status") != "invalid"):
         return "" if category == "未知类" else "名称命中明确未知名称规则，须输出未知类。"
@@ -193,18 +226,25 @@ def identity_result_issue(record: dict[str, Any], category: str, basis: str,
         if status in {"invalid", "unavailable"}:
             return ("身份核验结构无效；缺少来源或字段不符合协议。" if status == "invalid"
                     else f"可信资料查询未完成：{assessment['reason']}")
-        if status == "input_only" or status == "verified" and assessment.get("verification_basis") in {"erp_input", "model_knowledge", "insufficient"}:
+        # A combined label still carries no independent identity evidence.
+        input_basis = assessment.get("verification_basis") in (
+            "erp_input", "model_knowledge", "erp_input+model_knowledge", "model_knowledge+erp_input")
+        if status == "input_only" or status == "verified" and (input_basis or assessment.get("verification_basis") == "insufficient"):
             if (not require_query_verification and status == "input_only"
-                    and assessment.get("verification_basis") in {"erp_input", "model_knowledge"}
-                    and not assessment.get("searched") and not assessment.get("source_url")
+                    and input_basis
+                    and not assessment.get("source_url")
                     and not assessment.get("source_ref") and not assessment.get("verified_cas")
                     and not assessment.get("verified_name")):
-                return ""  # Accept a category without claiming verified identity.
+                # A search attempt can end without a usable source. Keep the
+                # reported attempt and accept the category without verifying identity.
+                return ""
             return "仅ERP输入或模型知识，尚无独立核验依据。"
         if status == "category_consensus":
             if local:
                 return "已有唯一核验身份，不能改用候选类别一致路径。"
-            return consensus_result_issue(record, category, assessment, settings, rule_ids)
+            return consensus_result_issue(record, category, assessment, settings, rule_ids,
+                                          priority=getattr(name_rule_engine, "priority", ()),
+                                          require_query_verification=require_query_verification)
         if status == "verified" and assessment.get("source_ref") == "local_identity":
             if not local:
                 return "未提供被引用的已核验本地身份资料。"
@@ -245,15 +285,19 @@ def identity_result_issue(record: dict[str, Any], category: str, basis: str,
 
 
 def consensus_result_issue(record: dict[str, Any], category: str, assessment: dict[str, Any],
-                           settings: dict[str, Any] | None, rule_ids: set[str] | dict[str, str] | None) -> str:
+                           settings: dict[str, Any] | None, rule_ids: set[str] | dict[str, str] | None, *,
+                           require_query_verification: bool = True, priority=()) -> str:
     from category_mapper import to_erp_property
 
     scope = assessment.get("candidate_scope")
     candidates = assessment.get("candidates")
     target = to_erp_property(category, settings)
-    if not assessment.get("searched") or not target:
-        return "共同类别判定未完成可信资料核查或类别无效。"
     alternatives = isinstance(scope, dict) and scope.get("basis") == "identity_alternatives"
+    from reagent_identity import ReagentIdentityResolver
+    erp_cas = str(record.get("CAS号") or "").strip()
+    category_only = alternatives and not require_query_verification and not ReagentIdentityResolver.is_valid_cas(erp_cas)
+    if (not category_only and not assessment.get("searched")) or not target:
+        return "共同类别判定未完成可信资料核查或类别无效。"
     if (not isinstance(scope, dict) or scope.get("complete") is not True
             or not isinstance(candidates, list) or not 2 <= len(candidates) <= 5):
         return "缺少能够限定全部候选的来源、原文或完整候选集合。"
@@ -274,18 +318,20 @@ def consensus_result_issue(record: dict[str, Any], category: str, assessment: di
     for candidate in candidates:
         if not isinstance(candidate, dict):
             return "候选结构无效。"
-        cas = candidate.get("cas")
-        if not isinstance(cas, str) or not re.fullmatch(r"\d{2,7}-\d{2}-\d", cas):
-            return "候选CAS格式无效。"
-        digits = cas.replace("-", "")
-        if cas in seen or sum(int(d) * i for i, d in enumerate(reversed(digits[:-1]), 1)) % 10 != int(digits[-1]):
-            return "候选CAS重复或校验位无效。"
-        seen.add(cas)
-        name = candidate.get("name")
+        if not category_only:
+            cas = candidate.get("cas")
+            if not isinstance(cas, str) or not re.fullmatch(r"\d{2,7}-\d{2}-\d", cas):
+                return "候选CAS格式无效。"
+            digits = cas.replace("-", "")
+            if cas in seen or sum(int(d) * i for i, d in enumerate(reversed(digits[:-1]), 1)) % 10 != int(digits[-1]):
+                return "候选CAS重复或校验位无效。"
+            seen.add(cas)
+            name = candidate.get("name")
+            if (not isinstance(name, str) or not name_key(name) or (not alternatives and name_key(name) not in quote)
+                    or not valid_source_url(candidate.get("source_url"))):
+                return "候选身份来源或范围对应关系不完整。"
         ids = candidate.get("rule_ids")
-        if (not isinstance(name, str) or not name_key(name) or (not alternatives and name_key(name) not in quote)
-                or not valid_source_url(candidate.get("source_url"))
-                or candidate.get("all_rules_checked") is not True
+        if (candidate.get("all_rules_checked") is not True
                 or not isinstance(ids, list) or not ids or not rule_ids
                 or any(not isinstance(rule, str) or rule not in rule_ids for rule in ids)):
             return "候选身份来源、范围对应关系或启用规则审计不完整。"
@@ -293,10 +339,15 @@ def consensus_result_issue(record: dict[str, Any], category: str, assessment: di
         if not mapped or mapped == "未知类":
             return "候选类别无效。"
         categories.add(mapped)
-        if isinstance(rule_ids, dict) and any(to_erp_property(rule_ids[rule], settings) != mapped for rule in ids):
-            return "候选引用的规则类别与共同类别不一致。"
+        if isinstance(rule_ids, dict):
+            hits = {to_erp_property(rule_ids[rule], settings) for rule in ids}
+            if hits != {mapped}:
+                ordered = [to_erp_property(c, settings) for c in priority]
+                if (not category_only or not all(hits) or not hits.issubset(ordered)
+                        or min(hits, key=ordered.index) != mapped):
+                    return "候选引用的规则类别与共同类别不一致。"
     if target != (next(iter(categories)) if len(categories) == 1 else "未知类"):
         return "候选类别不一致或与正式类别不一致。"
-    if str(record.get("CAS号") or "").strip() in seen:
+    if erp_cas in seen:
         return "ERP CAS已对应已核验候选，应优先按该CAS确认身份，而非采用身份歧义例外。"
     return ""

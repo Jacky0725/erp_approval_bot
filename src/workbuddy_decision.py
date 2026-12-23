@@ -10,8 +10,9 @@ from typing import Any
 
 from category_mapper import to_erp_property
 from reagent_identity import ReagentIdentityResolver
-from rule_engine import RuleEngine
+from rule_engine import ANILINE_RULE, CYCLIC_THIOETHER, RuleEngine
 from workbuddy_identity import parse_identity_assessment, explicit_unknown_name_rule
+from workbuddy_result_writer import valid_basis
 
 VERSION = "rule-first-20261208-v2-sources"
 INSTRUCTIONS = (
@@ -66,9 +67,17 @@ def prepare(bridge: Any, state: dict) -> None:
                   and bridge.config["headless"].get("model_solution_judgment") is True)
     if model_mode:
         state["model_solution_judgment"] = True
+        state["targeted_evidence_repair"] = (
+            bridge.config["headless"].get("evidence_repair") or {}).get("enabled") is True
+    from workbuddy_consistency import reagent_group_key
+    plans = {}
     for item in state["items"]:
         if model_mode:
             item["model_solution_judgment"] = True
+        group = reagent_group_key(item["input"])
+        if group and group in plans:
+            item.update(deepcopy(plans[group]))
+            continue
         solvent = explicit_nonwater_solvent(item["input"])
         if solvent:
             item["nonwater_solvent"] = solvent
@@ -94,6 +103,9 @@ def prepare(bridge: Any, state: dict) -> None:
         item["name_rule_plan"] = ({**name_decision, "identity_check_exempt": True} if name_decision else
             engine.classify({"reagent_name": item["input"]["试剂名称"],
                 "cas": item["input"].get("CAS号", ""), "ordinary_evidence_complete": False}))
+        if group:
+            plans[group] = {k: item[k] for k in ("nonwater_solvent", "aqueous_plan", "component_hint",
+                            "named_pure_plan", "aqueous_candidate_requested", "name_rule_plan") if k in item}
 
 
 def complete_aqueous_candidates(bridge: Any, state: dict, rows: list[dict]) -> None:
@@ -130,11 +142,6 @@ def complete_aqueous_candidates(bridge: Any, state: dict, rows: list[dict]) -> N
     bridge.save(state)
 
 
-def _source_text(url: str, trace: list[dict]) -> str:
-    from workbuddy_sources import source_index, resolve_source
-    return "\n".join(s["text"] for s in resolve_source(source_index(trace), {"source_url":url}))
-
-
 def _compact(value: str) -> str:
     from workbuddy_sources import normalize_text
     return normalize_text(value)
@@ -143,6 +150,102 @@ def _compact(value: str) -> str:
 def candidate_rule_categories(engine: RuleEngine) -> dict[str, str]:
     return {r.rule_id: r.category for r in engine.rules if r.rule_id} | {
         t.threshold_id: t.category for t in engine.thresholds if t.threshold_id}
+
+
+def reusable_consensus(bridge, state, item, parents):
+    """Re-evaluate a frozen candidate consensus, never a prior ERP write or failed delivery."""
+    refs = item.get("rejudges") or []
+    if (len(refs) != 1 or not refs[0].get("request_id") or refs[0]["record_key"] != item["key"]
+            or state.get("rule_first_version") != VERSION or state.get("require_query_verification") is not False
+            or not state.get("model_solution_judgment")):
+        return None
+    from workbuddy_bridge import review_can_be_rejudged
+    from workbuddy_identity import identity_result_issue
+    ref = refs[0]
+    parent = parents[ref["batch_id"]]
+    old = next(i for i in parent["items"] if i["key"] == item["key"])
+    if (not review_can_be_rejudged(parent, old) or old["input"] != item["input"]
+            or parent["rules_sha256"] != state["rules_sha256"] or not parent.get("rule_decisions_sha256")
+            or parent.get("dispatch_state") != "submitted" or parent.get("dispatch_mode") != "headless"):
+        return None
+    payload = (bridge.batch_path(parent) / "rule_decisions.json").read_bytes()
+    if hashlib.sha256(payload).hexdigest() != parent["rule_decisions_sha256"]:
+        raise ValueError("原复判批次的判定记录已变化，禁止复用。")
+    saved = json.loads(payload)
+    if saved["inputs_sha256"] != digest([i["input"] for i in parent["items"]]):
+        raise ValueError("原批次输入摘要不一致。")
+    row = next(r for r in saved["model_rows"] if r["记录ID"] == item["key"])
+    if (parse_identity_assessment(row["判断依据"]) or {}).get("status") != "category_consensus":
+        return None
+    engine = engine_for(bridge, state)
+    result, audit = classify(engine, item, row, [], bridge.settings, require_query_verification=False)
+    category = result["物化特性类别"]
+    if (audit["decision_origin"] != "candidate_categories" or category in {"未知类", "需人工复核"}
+            or category != to_erp_property(row["物化特性类别"], bridge.settings)
+            or identity_result_issue(item["input"], category, result["判断依据"], item.get("identity_evidence"),
+                                     settings=bridge.settings, rule_ids=candidate_rule_categories(engine), name_rule_engine=engine,
+                                     require_query_verification=False)):
+        return None
+    return row
+
+
+def replay_verified_family(bridge, state, item, parents):
+    """Replay a complete immutable receipt for a single requested family-name review."""
+    from workbuddy_bridge import review_can_be_rejudged
+    from workbuddy_evidence import initial_checkpoint
+    from workbuddy_identity import identity_result_issue
+
+    original = item["input"]
+    if (len(state["items"]) != 1 or state.get("rule_first_version") != VERSION
+            or not state.get("model_solution_judgment") or state.get("require_query_verification") is not False
+            or any(original.get(k) for k in ("desc", "CAS号", "_formulation_spec"))):
+        return None
+    engine = engine_for(bridge, state)
+    plan = engine.classify({"reagent_name": original["试剂名称"], "ordinary_evidence_complete": False})
+    expected = plan.get("final_category")
+    family = {ANILINE_RULE}
+    if CYCLIC_THIOETHER.fullmatch(original["试剂名称"]):
+        family.add("LEGACY-ODO-0055")
+    if (not expected or plan.get("need_manual_review", True)
+            or not family.intersection(plan.get("matched_rule_ids", []))):
+        return None
+    refs = item.get("rejudges", [])
+    visited = set()
+    while len(refs) == 1 and refs[0].get("request_id") and refs[0]["record_key"] == item["key"]:
+        parent = parents[refs[0]["batch_id"]]
+        if parent["batch_id"] in visited:
+            return None
+        visited.add(parent["batch_id"])
+        old = next(i for i in parent["items"] if i["key"] == item["key"])
+        if (not review_can_be_rejudged(parent, old) or old["input"] != original
+                or parent["rules_sha256"] != state["rules_sha256"] or parent.get("dispatch_mode") != "headless"
+                or parent.get("dispatch_state") != "submitted" or not parent.get("rule_decisions_sha256")):
+            return None
+        payload = (bridge.batch_path(parent) / "rule_decisions.json").read_bytes()
+        if hashlib.sha256(payload).hexdigest() != parent["rule_decisions_sha256"]:
+            raise ValueError("历史规则判定摘要不一致，禁止复用。")
+        saved = json.loads(payload)
+        if saved["inputs_sha256"] != digest([i["input"] for i in parent["items"]]):
+            raise ValueError("历史判定输入不一致，禁止复用。")
+        row = next(r for r in saved["model_rows"] if r["记录ID"] == item["key"])
+        if row["物化特性类别"] != expected:
+            return None
+        refs = old.get("rejudges", [])
+        if (parse_identity_assessment(row["判断依据"]) or {}).get("status") != "verified":
+            continue
+        checkpoint = initial_checkpoint(bridge, parent)
+        if not checkpoint:
+            return None
+        result, audit = classify(engine, item, row, checkpoint[1], bridge.settings)
+        if (audit["decision_origin"] != "rule_engine" or not audit.get("identity_verified")
+                or audit.get("source_binding") != "actual_source_receipt"
+                or not family.intersection(audit["rule_result"].get("matched_rule_ids", []))
+                or result["物化特性类别"] != row["物化特性类别"]
+                or identity_result_issue(original, result["物化特性类别"], result["判断依据"],
+                                         settings=bridge.settings, name_rule_engine=engine)):
+            return None
+        return row, checkpoint[1], parent["batch_id"]
+    return None
 
 
 def _rank_category(engine: RuleEngine, value: str, settings: dict) -> int:
@@ -229,7 +332,8 @@ def _classify_mixture(engine: RuleEngine, item: dict, row: dict, source: dict, s
             "reagent_name": comp_name,
             "cas": comp_cas,
             "evidence": "\n".join(comp_quotes),
-            "ordinary_evidence_complete": False,
+            "ordinary_evidence_complete": source_binding == "verified_pure_components",
+            "allow_default_normal": source_binding == "verified_pure_components" and bool(comp_accepted),
         })
         pure_plan = item.get("aqueous_plan") or {}
         pure = pure_plan.get("pure") or {}
@@ -290,9 +394,10 @@ def _classify_mixture(engine: RuleEngine, item: dict, row: dict, source: dict, s
         }
 
     result = deepcopy(row)
-    if source_binding == "mixture_component_receipts":
+    if source_binding in {"mixture_component_receipts", "verified_pure_components"}:
         tail = row["判断依据"].split("\n", 1)
-        result["判断依据"] = "身份核验：" + json.dumps(source, ensure_ascii=False) + "\n" + (tail[1] if len(tail) > 1 else "")
+        reason = source["reason"] if source_binding == "verified_pure_components" else (tail[1] if len(tail) > 1 else "")
+        result["判断依据"] = "身份核验：" + json.dumps(source, ensure_ascii=False) + "\n" + reason
 
     category = str(decision.get("final_category") or "")
     origin = "llm_fallback"
@@ -347,14 +452,25 @@ def _classify_mixture(engine: RuleEngine, item: dict, row: dict, source: dict, s
 
 
 def classify(engine: RuleEngine, item: dict, row: dict, trace: list[dict], settings: dict,
-             *, source_records: list[dict] | None = None) -> tuple[dict, dict]:
-    from workbuddy_sources import source_index, resolve_source, source_cas, bind_identity, segments, locate, rule_atoms
+             *, source_records: list[dict] | None = None,
+             require_query_verification: bool = True) -> tuple[dict, dict]:
+    from workbuddy_sources import (source_index, resolve_source, source_cas, bind_identity, segments, locate,
+                                   rule_atoms, hydrate_form, same_hydrate_sources)
     from workbuddy_aqueous import (RULE_ID as AQUEOUS_RULE, aqueous_assessment, explicit_nonwater_solvent,
                                    named_pure_assessment, purity_only_label)
     index = source_records if source_records is not None else source_index(trace)
     raw_name = item["input"]["试剂名称"]
     raw_cas = str(item["input"].get("CAS号") or "").strip()
     local = item.get("identity_evidence") or {}
+    if any(rule.rule_id == "BUS-HYDRATE-REFERENCE-001" for rule in engine.rules):
+        form = hydrate_form(raw_name)
+        if form is not None:
+            index = same_hydrate_sources(index, raw_name, raw_cas)
+            local_form = hydrate_form(local.get("standard_name", ""))
+            if form == "ambiguous" or (local_form != form and
+                    not (local_form in {None, "hydrate"} and local.get("cas") == raw_cas
+                         and ReagentIdentityResolver.is_valid_cas(raw_cas))):
+                local = {}
     parsed = parse_identity_assessment(row["判断依据"]) or {}
     if parsed.get("status") == "invalid":
         from workbuddy_evidence import raw_assessment
@@ -386,9 +502,9 @@ def classify(engine: RuleEngine, item: dict, row: dict, trace: list[dict], setti
         categories = {to_erp_property(c["category"], settings) for c in candidates
                       if isinstance(c, dict) and isinstance(c.get("category"), str)} if isinstance(candidates, list) else set()
         target = next(iter(categories)) if len(categories) == 1 else "未知类"
-        issue = consensus_result_issue(item["input"], target, parsed, settings,
-                                       candidate_rule_categories(engine))
-        if not issue and parsed["candidate_scope"]["basis"] == "identity_alternatives":
+        issue = consensus_result_issue(item["input"], target, parsed, settings, candidate_rule_categories(engine),
+                                       require_query_verification=require_query_verification, priority=engine.priority)
+        if not issue and require_query_verification and parsed["candidate_scope"]["basis"] == "identity_alternatives":
             for c in candidates:
                 if not any(source_cas(s) == c["cas"] and _identity_name_match(s, _compact(c["name"]))
                            for s in resolve_source(index, {"source_url": c["source_url"]})):
@@ -399,12 +515,44 @@ def classify(engine: RuleEngine, item: dict, row: dict, trace: list[dict], setti
         assessment = {**parsed, "status": "category_consensus"}
         for field in ("verified_cas", "verified_name", "spelling_correction", "source_ref"):
             assessment.pop(field, None)
-        reason = issue or ("候选类别不同，归未知类。" if target == "未知类" else f"所有已核实候选均为{target}。")
+        reason = issue
+        if not reason:
+            if target == "未知类":
+                reason = "候选类别不同，归未知类。"
+            elif not require_query_verification and parsed["candidate_scope"]["basis"] == "identity_alternatives":
+                reason = f"AI候选类别均为{target}；未逐项核实身份。"
+            else:
+                reason = f"所有已核实候选均为{target}。"
         result["判断依据"] = "身份核验：" + json.dumps(assessment, ensure_ascii=False) + "\n" + reason
         return result, {"record_id": item["key"], "model_category": row["物化特性类别"],
                         "final_category": result["物化特性类别"], "decision_origin": "candidate_categories",
                         "rule_result": {}, "accepted_facts": [], "rejected_facts": [issue] if issue else []}
     source, source_binding = bind_identity(parsed, item["input"], local, index)
+    profiles = settings.get("pure_component_evidence", {}).get(raw_name)
+    if profiles and not raw_cas and not local and not parsed.get("verified_cas") and not any(
+            str(item["input"].get(k) or "").strip() for k in ("desc", "type", "spec")):
+        from workbuddy_sources import _record, bind_mixture_components
+        # Use only reviewed pure-substance extracts, never the solution's SDS
+        # as a source for either pure substance.
+        pages = [_record(p["source_url"], p["name"], p["cas"] + "\n" + p["quote"]) for p in profiles]
+        components = [{"name": p["name"], "verified_cas": p["cas"], "source_url": p["source_url"]}
+                      for p in profiles]
+        facts = [{"entity_cas": p["cas"], "source_url": p["source_url"], "quotes": [p["quote"]]}
+                 for p in profiles]
+        pure, binding = bind_mixture_components(
+            dict(status="verified", searched=True, components=components, rule_facts=facts),
+            item["input"], [p for p in pages if p])
+        if binding == "mixture_component_receipts":
+            pure["reason"] = "原名明确两种组分，未标浓度。按核实的纯品资料分别判定，取最高优先级。"
+            return _classify_mixture(engine, item, row, pure, "verified_pure_components", pages, settings)
+    if source_binding == "shared_formulation_sds":
+        result = deepcopy(row)
+        result["物化特性类别"] = "需人工复核"
+        result["判断依据"] = "身份核验：" + json.dumps(source, ensure_ascii=False) + "\n" + source["reason"]
+        return result, {"record_id": item["key"], "model_category": row["物化特性类别"],
+                        "final_category": "需人工复核", "decision_origin": source_binding,
+                        "source_id": source["source_id"], "rule_result": {},
+                        "accepted_facts": [], "rejected_facts": []}
     spelling = None
     if source_binding == "actual_source_receipt" and not local and parsed.get("spelling_correction"):
         from workbuddy_sources import verified_spelling
@@ -495,13 +643,18 @@ def classify(engine: RuleEngine, item: dict, row: dict, trace: list[dict], setti
     name_decision = None if spelling else name_rule_decision(engine, item["input"], "\n".join(quotes))
     info = {"reagent_name": name, "cas": cas, "evidence": "\n".join(quotes),
             "ordinary_evidence_complete": False}
+    # Exact operator-confirmed short-chain diamines only, not a general amine suffix rule.
+    diamines = {"N1,N1,N2-三甲基乙二胺": "142-25-6", "2-二甲胺基乙胺": "108-00-9",
+                "N-甲基-1,3-丙二胺": "6291-84-5"}
+    if (raw_name in diamines and identity_ok and entity_cas == diamines[raw_name] and raw_cas in {"", entity_cas}
+            and not spelling and not any(item["input"].get(k) for k in ("type", "desc", "_formulation_spec"))
+            and candidate_rule_categories(engine).get("LEGACY-ODO-0054") == "异味"):
+        info["evidence"] += "\n低级烷烃的氨基取代物"
     if local.get("name_normalization", {}).get("purity"):
         # Identity lookup may drop the grade suffix, but its percentage must
         # remain available to concentration-specific acid rules.
         info["concentration"] = local["name_normalization"]["purity"]
-    decision = engine.classify(info)
-    if name_decision:
-        decision = name_decision
+    decision = name_decision or engine.classify(info)
     named = item.get("named_pure_plan") or {}
     named_decision = named.get("decision") or {}
     named_applied = bool(named_decision.get("final_category") and not named_decision.get("need_manual_review", True)
@@ -537,7 +690,15 @@ def classify(engine: RuleEngine, item: dict, row: dict, trace: list[dict], setti
         decision = engine.classify({"reagent_name": raw_name})
     elif local_only and not ReagentIdentityResolver.is_valid_cas(raw_cas):
         decision = pre
-    identity_eligible = bool(explicit_unknown or local_only or identity_ok or name_decision or aqueous_applied or named_applied)
+    # Retain the original input_only assessment for the normal import checks.
+    # Never substitute a name for a supplied CAS or a disputed identity.
+    matched = decision.get("matched_rule_ids", [])
+    family_input = (not raw_cas and not local and parsed.get("status") == "input_only"
+                    and name == raw_name and (ANILINE_RULE in matched or (
+                        "LEGACY-ODO-0055" in matched and CYCLIC_THIOETHER.fullmatch(raw_name)
+                        and not any(item["input"].get(k) for k in ("desc", "_formulation_spec")))))
+    identity_eligible = bool(explicit_unknown or local_only or identity_ok or name_decision or aqueous_applied
+                             or named_applied or family_input)
     eligible = identity_eligible and not decision.get("need_manual_review", True)
     category = str(decision.get("final_category") or "")
     result = deepcopy(row)
@@ -605,6 +766,18 @@ def classify(engine: RuleEngine, item: dict, row: dict, trace: list[dict], setti
         result["物化特性类别"] = "需人工复核"
         origin = "aqueous_proof_missing"
         result["判断依据"] += "\n" + (aqueous.get("reason") or "缺少有效纯品分类结果，须针对该溶质补证。")
+    model_primary = item.get("model_solution_judgment") and not require_query_verification
+    if item.get("rejudges") and origin == "llm_fallback" and not explicit_unknown and not model_primary:
+        result["物化特性类别"] = "需人工复核"
+        result["判断依据"] += "\n复判缺少可核实的本地规则依据，保留复核。"
+        origin = "rejudgment_missing_proof"
+    if parsed.get("status") == "unavailable":
+        result = dict(row, 物化特性类别="需人工复核")
+        origin = "query_unavailable"
+    elif decision.get("dose_range_issue"):
+        result["物化特性类别"] = "需人工复核"
+        origin = "rule_engine_review"
+        result["判断依据"] += "\n" + decision["dose_range_issue"]
     if nonwater:
         result["判断依据"] += f"\nERP 标注溶剂：{nonwater}。按 BUS-MIXTURE-SOLVENT-001 评估成品或主要溶剂体系。"
     if spelling and source_binding == "actual_source_receipt" and not explicit_unknown:
@@ -614,8 +787,171 @@ def classify(engine: RuleEngine, item: dict, row: dict, trace: list[dict], setti
     return result, {"record_id": item["key"], "model_category": row["物化特性类别"],
         **({"verified_spelling": spelling} if spelling else {}),
         "final_category": result["物化特性类别"], "decision_origin": origin, "identity_binding": binding,
+        "identity_verified": identity_ok,
         "rule_result": decision, "accepted_facts": accepted, "rejected_facts": rejected, "fact_rejections": rejection_details, "source_binding": source_binding,
         **({"aqueous_plan": aqueous} if aqueous else {}), **({"nonwater_solvent": nonwater} if nonwater else {})}
+
+
+def missing_prior_exposure(bridge: Any, item: dict, evidence: str) -> bool:
+    """Do not erase an unresolved inhalation endpoint by dropping the source on rejudgment."""
+    if not item.get("rejudges"):
+        return False
+    for ref in item["rejudges"]:
+        if not ref.get("request_id") or ref["record_key"] != item["key"]:
+            continue
+        folder = bridge.batch_path(ref)
+        parent = json.loads((folder / "state.json").read_bytes())
+        if not parent.get("rule_decisions_sha256"):
+            continue
+        payload = (folder / "rule_decisions.json").read_bytes()
+        if hashlib.sha256(payload).hexdigest() != parent["rule_decisions_sha256"]:
+            raise ValueError("原复判批次的证据摘要不一致。")
+        old = next(d for d in json.loads(payload)["decisions"] if d["record_id"] == item["key"])
+        if old["decision_origin"] != "rule_engine_review":
+            continue
+        quotes = "\n".join(f["quote"] for f in old["accepted_facts"])
+        if not RuleEngine.inhalation_evidence_issue({"evidence": quotes}):
+            continue
+        previous = {(v, u) for v, u, _ in RuleEngine._inhalation_toxicity_values(quotes)}
+        current = {(v, u) for v, u, _ in RuleEngine._inhalation_toxicity_values(evidence)}
+        if not previous.issubset(current) or RuleEngine.inhalation_evidence_issue({"evidence": evidence}):
+            return True
+    return False
+
+
+def saved_decision_issues(bridge: Any, state: dict, number: str = "") -> dict[str, str]:
+    """Recheck machine-saved categories without replacing any original decisions."""
+    saved = [i for i in state["items"] if i.get("status") == "saved"
+             and not (i.get("operator_confirmed_category") or i.get("manual_save_only"))
+             and (not number or i["input"]["试剂清单号"] == number)]
+    if not saved or not state.get("rule_decisions_sha256"):
+        return {}
+    folder = bridge.batch_path(state)
+    payload = (folder / "rule_decisions.json").read_bytes()
+    if hashlib.sha256(payload).hexdigest() != state["rule_decisions_sha256"]:
+        raise ValueError("保存后核查：原判定记录摘要不一致。")
+    data = json.loads(payload)
+    if data["inputs_sha256"] != digest([i["input"] for i in state["items"]]):
+        raise ValueError("保存后核查：原始输入已变化。")
+    final = {r["记录ID"]: r["物化特性类别"] for r in data["final_rows"]}
+    decisions = {e["record_id"]: e for e in data["decisions"]}
+    issues = {}
+    engine = engine_for(bridge, state)
+    trace = None
+    for item in saved:
+        key = item["key"]
+        entry = decisions[key]
+        if not item.get("erp_category") or to_erp_property(final[key], bridge.settings) != item["erp_category"]:
+            issues[key] = "已保存类别与冻结判定不一致"
+            continue
+        if entry["decision_origin"] != "rule_engine":
+            continue
+        evidence = "\n".join(f["quote"] for f in entry["accepted_facts"])
+        if missing_prior_exposure(bridge, item, evidence):
+            issues[key] = "复判未补齐上一批吸入试验的相态或时长"
+            continue
+        if not re.search(r"(?:ld|lc)\s*50", evidence, re.I):
+            continue
+        # Replay the same pipeline so each ingredient keeps its own CAS, facts
+        # and priorities. Never pool component LD50s under the product name.
+        if trace is None:
+            from workbuddy_evidence import initial_checkpoint
+            from workbuddy_sources import source_index
+            checkpoint = initial_checkpoint(bridge, state)
+            trace = list(checkpoint[1]) if checkpoint else []
+            repair = folder / "evidence_repair_web.json"
+            if repair.exists():
+                trace.extend(json.loads(repair.read_bytes()))
+            index = source_index(trace)
+            models = {r["记录ID"]: r for r in data["model_rows"]}
+        check, replay = classify(engine, item, models[key], trace, bridge.settings, source_records=index,
+                                 require_query_verification=(state.get("dispatch_mode") != "headless"
+                                                             or state.get("require_query_verification") is not False))
+        if (replay["decision_origin"] != "rule_engine"
+                or to_erp_property(check["物化特性类别"], bridge.settings) != item["erp_category"]):
+            issues[key] = "毒性证据按当前解析结果无法确认已保存类别"
+    return issues
+
+
+def saved_list_block(bridge: Any, batches: list[dict], number: str) -> str:
+    for batch in batches:
+        for item in batch["items"]:
+            if (item["input"]["试剂清单号"] == number
+                    and item.get("error_code") == "SAVED_DECISION_MISMATCH"):
+                return "保存后核查未通过：" + item["detail"]
+        problems = saved_decision_issues(bridge, batch, number)
+        if problems:
+            item = next(i for i in batch["items"] if i["key"] in problems)
+            return f"保存后核查未通过：序号 {item['input'].get('序号', '')}，{problems[item['key']]}"
+    return ""
+
+
+def verified_memory_row(bridge, state, engine, item, source, cache):
+    """Never reuse a category alone. Require a saved exact peer and its source receipts."""
+    from workbuddy_consistency import classification_key
+    from workbuddy_evidence import initial_checkpoint
+
+    if not source or item.get("rejudges") or item.get("existing_peer_category"):
+        return None
+    match = re.fullmatch(r"workbuddy:([a-zA-Z0-9_-]+):([a-f0-9]{64})", source["source"])
+    if not match or match[1] == state["batch_id"]:
+        return None
+    batch_id, old_key = match.groups()
+    if batch_id not in cache:
+        path = bridge.directory / batch_id / "state.json"
+        if not path.is_file() or not path.resolve().is_relative_to(bridge.directory.resolve()):
+            return None
+        previous = json.loads(path.read_text(encoding="utf8"))
+        if (previous.get("batch_id") != batch_id or previous.get("status") != "completed"
+                or any(previous.get(k) != state.get(k) for k in
+                       ("rules_sha256", "rule_first_version", "identity_policy_version", "require_query_verification"))):
+            return None
+        cache[batch_id] = previous, initial_checkpoint(bridge, previous)
+    previous, checkpoint = cache[batch_id]
+    peer = next((p for p in previous["items"] if p["key"] == old_key), None)
+    if (not checkpoint or not peer or peer.get("status") != "saved"
+            or classification_key(peer["input"]) != classification_key(item["input"])
+            or peer.get("identity_evidence") != item.get("identity_evidence")):
+        return None
+    rows, trace = checkpoint
+    old = next((r for r in rows if r["记录ID"] == old_key), None)
+    if not old or (parse_identity_assessment(old["判断依据"]) or {}).get("status") != "verified":
+        return None
+    row = {**old, "记录ID": item["key"]}
+    result, audit = classify(engine, item, row, trace, bridge.settings, require_query_verification=True)
+    if (audit["decision_origin"] != "rule_engine" or audit["source_binding"] != "actual_source_receipt"
+            or not audit["identity_verified"] or audit["rejected_facts"]
+            or result["物化特性类别"] != source["final_category"]
+            or result["物化特性类别"] != (peer.get("result") or {}).get("物化特性类别")):
+        return None
+    item["replayed_evidence_batch"] = batch_id
+    return item, row, trace
+
+
+def verified_local_row(engine, item, settings):
+    """Only bypass the model when a frozen local decision passes normal adjudication."""
+    from reagent_name_rules import known_family_rule
+    if item.get("rejudges") or item.get("nonwater_solvent") or item.get("existing_peer_category"):
+        return None
+    plan = item.get("aqueous_plan") or item.get("named_pure_plan") or {}
+    expected = plan.get("decision") or {}
+    allowed = {"local_aqueous_rule", "local_named_pure_rule"}
+    record = item["input"]
+    family = known_family_rule(record["试剂名称"])
+    if (not plan and family and not record.get("desc") and not record.get("_formulation_spec")
+            and family in item.get("name_rule_plan", {}).get("name_rule_ids", ())):
+        expected = item["name_rule_plan"]
+        allowed = {"local_name_rule"}
+    if not expected.get("final_category") or expected.get("need_manual_review", True):
+        return None
+    row = {"记录ID": item["key"], "物化特性类别": "需人工复核",
+           "判断依据": "按本批冻结的名称、纯品或专项浓度规则复算。"}
+    result, audit = classify(engine, item, row, [], settings)
+    if (audit["source_binding"] in allowed
+            and audit["decision_origin"] == "rule_engine"
+            and result["物化特性类别"] == expected["final_category"]):
+        return row
+    return None
 
 
 def publish_local_aqueous_result(bridge: Any, state: dict) -> None:
@@ -640,6 +976,23 @@ def publish_local_aqueous_result(bridge: Any, state: dict) -> None:
     freeze_and_publish_headless_result(bridge, state, judgments)
 
 
+def adopted_model_decisions(bridge: Any, state: dict) -> dict[str, dict]:
+    if not state.get("adopt_explicit_model_category") or not state.get("rule_decisions_sha256"):
+        return {}
+    payload = (bridge.batch_path(state) / "rule_decisions.json").read_bytes()
+    if hashlib.sha256(payload).hexdigest() != state["rule_decisions_sha256"]:
+        raise ValueError("本批 AI 判定审计发生变化，禁止写入。")
+    saved = json.loads(payload)
+    if (saved["inputs_sha256"] != digest([i["input"] for i in state["items"]])
+            or saved["rules_sha256"] != state["rules_sha256"]):
+        raise ValueError("本批 AI 判定审计与输入或规则不一致，禁止写入。")
+    decisions = {entry["record_id"]: entry for entry in saved["decisions"] if "model_adoption" in entry}
+    for item in state["items"]:
+        if item["key"] in decisions and item["result"]["物化特性类别"] != decisions[item["key"]]["final_category"]:
+            raise ValueError("本批 AI 判定与冻结结果的类别不一致，禁止写入。")
+    return {key: entry["model_adoption"] for key, entry in decisions.items()}
+
+
 def finalize(bridge: Any, state: dict, rows: list[dict], trace: list[dict] | None = None) -> list[dict]:
     if state.get("rule_first_version") != VERSION:
         return rows  # Existing frozen historical batches are never silently reclassified.
@@ -660,8 +1013,48 @@ def finalize(bridge: Any, state: dict, rows: list[dict], trace: list[dict] | Non
     from workbuddy_sources import source_index
     records = source_index(trace or [])
     final, audit = [], []
+    decisions = {}
+    originals = {}
+    if state.get("adopt_explicit_model_category"):
+        from workbuddy_evidence import original_model_checkpoint, repair_model_judgments
+        checkpoint = original_model_checkpoint(bridge, state)
+        # Prefer a clear follow-up category, preserving a clear first answer if follow-up is inconclusive.
+        for reply in [*(checkpoint[0] if checkpoint else rows), *repair_model_judgments(bridge, state)]:
+            target = to_erp_property(reply["物化特性类别"], bridge.settings)
+            if target and valid_basis(reply["判断依据"]):
+                originals[reply["记录ID"]] = (reply, target)
     for row in rows:
-        resolved, entry = classify(engine, items[row["记录ID"]], row, trace or [], bridge.settings, source_records=records)
+        item = items[row["记录ID"]]
+        # Reuse only identical evidence, formulation and model answers in this frozen batch.
+        cache_key = None
+        if state.get("model_solution_judgment") and not item.get("rejudges"):
+            cache_key = digest([{k: v for k, v in item.items() if k not in ("input", "key", "reused_model_record")},
+                                {k: v for k, v in item["input"].items() if k not in ("序号", "_erp_record_id")},
+                                {k: v for k, v in row.items() if k != "记录ID"}])
+        if cache_key in decisions:
+            resolved, entry = deepcopy(decisions[cache_key])
+            resolved["记录ID"] = entry["record_id"] = item["key"]
+        else:
+            resolved, entry = classify(engine, item, row, trace or [], bridge.settings, source_records=records,
+                                       require_query_verification=(state.get("dispatch_mode") != "headless"
+                                                                   or state.get("require_query_verification") is not False))
+            if cache_key:
+                decisions[cache_key] = deepcopy((resolved, entry))
+        if (entry["decision_origin"] in {"rule_engine", "llm_fallback"}
+                and missing_prior_exposure(bridge, item, "\n".join(f["quote"] for f in entry["accepted_facts"]))):
+            resolved["物化特性类别"] = entry["final_category"] = "需人工复核"
+            resolved["判断依据"] += "\n复判未补齐上一批吸入试验的相态或时长。"
+            entry["decision_origin"] = "prior_exposure_unresolved"
+        if item["key"] in originals:
+            original, model_target = originals[item["key"]]
+            rule_category = resolved["物化特性类别"]
+            overridden = model_target != to_erp_property(rule_category, bridge.settings)
+            entry["model_adoption"] = {"rule_category": rule_category, "overrode_rule_category": overridden}
+            if overridden:
+                resolved["物化特性类别"] = entry["final_category"] = original["物化特性类别"]
+                resolved["判断依据"] = original["判断依据"] + "\n按本批策略采纳模型的明确类别。"
+                entry["decision_origin"] = "explicit_model_category"
+                entry.pop("verified_spelling", None)
         if entry.get("verified_spelling"):
             items[row["记录ID"]]["verified_spelling"] = entry["verified_spelling"]
         final.append(resolved)

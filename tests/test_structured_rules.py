@@ -9,6 +9,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT_DIR / "src"))
 
 from rule_engine import RuleEngine  # noqa: E402
+from category_mapper import to_erp_property  # noqa: E402
 from reagent_name_rules import unknown_reagent_name_reason  # noqa: E402
 
 
@@ -18,13 +19,12 @@ class StructuredRulesTest(unittest.TestCase):
             with self.subTest(name=name):
                 result = self.engine.classify({"reagent_name": name, "ordinary_evidence_complete": False})
                 self.assertEqual(result["final_category"], "普通类")
-        # The latest explicit-unknown policy supersedes the old family exception.
-        self.assertTrue(unknown_reagent_name_reason("未知氨基酸"))
+        self.assertFalse(unknown_reagent_name_reason("未知氨基酸"))
         self.assertTrue(unknown_reagent_name_reason("未知样品（疑似氨基酸）"))
         self.assertEqual(self.engine.classify({"reagent_name": "三氟甲磺酸"})["final_category"], "特殊酸")
         self.assertEqual(self.engine.classify({
             "reagent_name": "未知氨基酸", "evidence": "oral LD50 25 mg/kg",
-        })["final_category"], "未知类")
+        })["final_category"], "高毒类")
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -821,6 +821,83 @@ class StructuredRulesTest(unittest.TestCase):
         self.assertNotIn("T-ACU-DERM-001", result.get("matched_rule_ids", []))
         self.assertNotIn("剧毒品", result["matched_categories"])
 
+    def test_ld50_injection_suffix_overrides_nearby_hazard_labels(self) -> None:
+        for suffix in ("(大鼠、腹內注射)", "（大鼠腹腔注射）", " (rat, intraperitoneal)"):
+            with self.subTest(suffix=suffix):
+                result = self.engine.classify({
+                    "reagent_name": "测试物",
+                    "evidence": "Acute Tox. 3 Oral - Acute Tox. 4 Dermal 動物半致死劑量(LD50) 76mg/kg" + suffix,
+                })
+                self.assertNotIn("T-TOX-DERM-001", result.get("matched_rule_ids", []))
+                self.assertNotIn("T-IRR-ORAL-001", result.get("matched_rule_ids", []))
+                self.assertNotIn("高毒类", result["matched_categories"])
+
+    def test_ld50_explicit_oral_dose_does_not_inherit_dermal_label(self) -> None:
+        result = self.engine.classify({
+            "reagent_name": "测试物",
+            "evidence": "经皮 急性毒性 类别4 经口 毒性 LD50 oral in bird - wild: 23700ug/kg",
+        })
+        self.assertIn("T-TOX-002", result["matched_rule_ids"])
+        self.assertNotIn("T-ACU-DERM-001", result["matched_rule_ids"])
+        self.assertNotIn("剧毒品", result["matched_categories"])
+
+    def test_named_derivatives_require_the_product_name(self) -> None:
+        for name, expected in (("邻氨基三氟甲苯", "高毒类"), ("2-aminobenzotrifluoride", "高毒类"),
+                               ("环己烯硫化物(7-硫杂双环[4.1.0]庚烷)", "异味"), ("四氢噻吩", "异味")):
+            with self.subTest(name=name):
+                self.assertEqual(self.engine.classify({"reagent_name": name})["final_category"], expected)
+                self.assertNotEqual(self.engine.classify({"reagent_name": name + "溶液"})["final_category"], expected)
+                self.assertNotEqual(self.engine.classify({"reagent_name": "样品", "text": name})["final_category"], expected)
+
+    def test_confirmed_name_examples_use_existing_priorities(self) -> None:
+        for name, cas, expected, secondary in (
+            ("4-溴硼酸重氮苯四氟硼酸盐", "673-40-5", "易爆类", "溴碘类"),
+            ("4-溴苯基重氮四氟硼酸盐", "673-40-5", "易爆类", "溴碘类"),
+            ("2-Mercaptoethanol(β-巯基乙醇)", "60-24-2", "高毒类", "异味"),
+            ("β-巯基乙醇", "60-24-2", "高毒类", "异味"),
+        ):
+            with self.subTest(name=name):
+                result = self.engine.classify({"reagent_name": name, "cas": cas})
+                self.assertEqual(result["final_category"], expected)
+                self.assertIn(secondary, result["matched_categories"])
+                self.assertFalse(result["need_manual_review"])
+                self.assertTrue(self.engine.classify({"reagent_name": name, "cas": "64-17-5"})["need_manual_review"])
+        for name, expected in (("4-Bromobenzenediazonium tetrafluoroborate", "易爆类"),
+                               ("beta-Mercaptoethanol", "高毒类")):
+            self.assertEqual(self.engine.classify({"reagent_name": name})["final_category"], expected)
+
+    def test_family_names_must_match_whole_product(self) -> None:
+        for name in ("重氮甲烷", "4-溴苯四氟硼酸盐", "4-溴苯重氮四氟硼酸盐溶液",
+                     "巯基乙醇乙酸酯", "β-巯基乙醇(混合液)", "无巯基乙醇", "β-巯基乙醇标准液"):
+            result = self.engine.classify({"reagent_name": name})
+            self.assertNotIn("BUS-EXP-ARYLDIAZONIUM-001", result.get("matched_rule_ids", []))
+            self.assertNotIn("BUS-TOX-MERCAPTOETHANOL-001", result.get("matched_rule_ids", []))
+
+    def test_ld50_limits_are_not_measured_values(self) -> None:
+        for bound in ("≤50", "<= 50", "≦50", "< 50", "大于50", "≥ 50"):
+            text = f"oral LD50 {bound} mg/kg; liquid flash point 45 °C"
+            self.assertEqual(self.engine._toxicity_values(text), [])
+            result = self.engine.classify({"reagent_name": "氯乙酸异丙酯", "evidence": text})
+            self.assertTrue(result["need_manual_review"])
+            self.assertIn("边界值", result["reason"])
+        measured = self.engine.classify({"reagent_name": "氯乙酸异丙酯", "evidence": "oral LD50 50 mg/kg"})
+        self.assertEqual(measured["final_category"], "高毒类")
+        self.assertFalse(measured["need_manual_review"])
+
+    def test_toxicity_ranges_and_exposure_context(self) -> None:
+        evidence = "98-162 mg/kg LD50, oral (Rat), 112-224 mg/kg LD50, skin (Rabbit)"
+        self.assertEqual(self.engine._toxicity_values(evidence), [])
+        result = self.engine.classify({"reagent_name": "巯基乙醇", "evidence": evidence})
+        self.assertTrue(result["need_manual_review"])
+        self.assertIn("区间", result["reason"])
+        info = {"toxicity": "大鼠吸入 LC50 蒸气 1300 mg/m³ 4h；LC50 0.2 mg/L (斑马鱼 96h)"}
+        self.assertEqual([(v, u) for v, u, _ in self.engine._inhalation_toxicity_values(info["toxicity"])],
+                         [(1.3, "mg/l")])
+        self.assertFalse(self.engine.inhalation_evidence_issue(info))
+        info["toxicity"] += "；LC50 1920mg/m3 (大鼠吸入)"
+        self.assertIn("相态", self.engine.inhalation_evidence_issue(info))
+        self.assertIn("时长", self.engine.inhalation_evidence_issue(info))
+
     def test_verified_dermal_ld50_still_uses_dermal_threshold(self) -> None:
         result = self.engine.classify(
             {
@@ -1153,9 +1230,18 @@ class StructuredRulesTest(unittest.TestCase):
         self.assertEqual(contained_chemical["final_category"], "易燃液体")
 
     def test_v5_acute_poison_category_does_not_force_manual_review(self) -> None:
-        result = self.engine.classify({"reagent_name": "\u6c30\u5316\u94a0", "text": "\u6c30\u5316\u94a0"})
+        result = self.engine.classify({"reagent_name": "测试样品", "evidence": "大鼠经口 LD50 4 mg/kg"})
 
         self.assertEqual(result["final_category"], "\u5267\u6bd2\u54c1")
+        self.assertIn("T-TOX-001", result["matched_rule_ids"])
+        self.assertFalse(result["need_manual_review"])
+
+    def test_acute_catalog_takes_priority_over_generic_poison_category(self) -> None:
+        result = self.engine.classify({"reagent_name": "氰化钠", "text": "氰化钠"})
+        self.assertEqual(result["final_category"], "不建议接收类")
+        self.assertIn("剧毒品", result["matched_categories"])
+        self.assertIn("REG-CN-ACUTE-2015-1688", result["matched_rule_ids"])
+        self.assertEqual(to_erp_property(result["final_category"]), "拒收类")
         self.assertFalse(result["need_manual_review"])
 
 

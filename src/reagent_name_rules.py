@@ -11,14 +11,26 @@ UNKNOWN_CATEGORY = "未知类"
 GENERIC_UNIDENTIFIED_NAME_PATTERN = r"^(?:(?:某种|某|一种|不明|不明成分|成分不明|不详)?(?:无色|白色|黑色|灰色|绿色|红色|黄色|蓝色|棕色|褐色|透明|不透明|浅绿色|淡黄色|深绿色)?(?:结晶性|结晶|固体|液体|固态|液态)?(?:粉末|粉体|粉状物|固体|液体|有机物|无机物|盐类|化学品|物质|样品))$"
 
 
+def identity_label(raw_name: str) -> str:
+    """Strip only explicit missing attributes. Never discard an unknown component."""
+    name = re.sub(r"\s+", "", str(raw_name or ""))
+    cleaned = re.sub(r"[（(]?(?:(?:浓度|纯度|规格)(?:未知|不明)|未知(?:浓度|纯度|规格))[）)]?", "", name)
+    cleaned = cleaned.strip("，,、-") or name
+    if cleaned.endswith("氨基酸水溶液"):
+        cleaned = cleaned.removesuffix("水溶液") + "溶液"
+    return cleaned
+
+
 def direct_unknown_name_reason(raw_name: str) -> str:
     name = re.sub(r"\s+", "", str(raw_name or ""))
     if name in {"标签不清", "标签模糊", "标签腐烂", "标签损坏", "无法辨识", "无法识别", "无标签", "标签缺失"}:
         return "名称仅说明标签不清或无法辨识物质，直接判未知类，无需身份核验或补查。"
-    identity_name = re.sub(r"(?:浓度|纯度)未知|未知(?:浓度|纯度)", "", name)
+    identity_name = identity_label(name)
+    if known_family_rule(identity_name):
+        return ""
     if "未知" in identity_name:
         return "试剂名称明确标注未知，按本地名称规则直接判未知类，无需身份核验或补查。"
-    if re.fullmatch(GENERIC_UNIDENTIFIED_NAME_PATTERN, name):
+    if re.fullmatch(GENERIC_UNIDENTIFIED_NAME_PATTERN, identity_name):
         return "试剂名称仅描述颜色、形态或物质大类，未指明具体物质，直接判未知类，无需身份核验或补查。"
     return ""
 
@@ -44,7 +56,26 @@ AMINO_ACID_FAMILY_LABEL = r"(?:(?:未知|不明|混合|复合)?氨基酸(?:类)?
 
 
 def is_amino_acid_family_label(raw_name: str) -> bool:
-    return bool(re.fullmatch(AMINO_ACID_FAMILY_LABEL, re.sub(r"\s+", "", str(raw_name or "")), re.I))
+    return bool(re.fullmatch(AMINO_ACID_FAMILY_LABEL, identity_label(raw_name), re.I))
+
+# Full labels only. Neither a suspected family nor "unknown ingredient + X" qualifies.
+FAMILY_LABELS = {
+    "BUS-NOR-BIO-CULTURE-001": r"培养基|琼脂|培养液|肉汤|蛋白胨",
+    "BUS-NOR-BIO-MACRO-001": r"抗体|蛋白质?|酶(?:制剂)?|多肽|核酸|质粒",
+    "BUS-NOR-BIO-BUFFER-001": r"缓冲液|磷酸盐缓冲液",
+    "BUS-NOR-POLYMER-MATERIAL-001": r"聚合物|橡胶|树脂|高分子材料",
+}
+
+
+def known_family_rule(raw_name: str) -> str:
+    name = identity_label(raw_name)
+    if is_amino_acid_family_label(name):
+        return "BUS-NOR-AMINO-ACID-001"
+    for rule_id, pattern in FAMILY_LABELS.items():
+        if re.fullmatch(rf"(?:(?:品种|种类)?(?:未知|不明))?(?:{pattern})(?:[（(]?(?:品种|种类)(?:未知|不明)[）)]?)?", name):
+            return rule_id
+    return ""
+
 
 UNKNOWN_REAGENT_NAME_PATTERNS = (
     "\u672a\u77e5",
@@ -106,6 +137,8 @@ def business_normal_name_reason(raw_name: str, *extra_values: Any) -> str:
     if any(token in normalized for token in ("\u65e0\u6807\u7b7e", "\u6a21\u62df\u8bd5\u5242", "\u5b8c\u5168\u4e0d\u5b58\u5728")):
         return ""
     for pattern in BUSINESS_NORMAL_NAME_PATTERNS:
+        if pattern == "ICP" and not re.search(r"(?<![a-z])icp(?![a-z])", text, re.I):
+            continue
         if pattern.lower() in normalized:
             return (
                 "\u8bd5\u5242\u540d\u79f0\u547d\u4e2d\u666e\u901a\u7c7b\u4e1a\u52a1\u5173\u952e\u8bcd"
@@ -137,8 +170,9 @@ def unknown_reagent_name_reason(raw_name: str, *extra_values: Any) -> str:
     direct_reason = direct_unknown_name_reason(raw_name)
     if direct_reason:
         return direct_reason
-    if is_amino_acid_family_label(raw_name):
+    if known_family_rule(raw_name):
         return ""
+    raw_name = identity_label(raw_name)
     text = " ".join(str(value or "") for value in (raw_name, *extra_values))
     normalized = re.sub(r"\s+", "", text).lower()
     for pattern in UNKNOWN_REAGENT_NAME_PATTERNS:

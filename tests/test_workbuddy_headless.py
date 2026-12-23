@@ -295,6 +295,16 @@ def test_parse_cli_output_classifies_error_types(message: str, expected_code: st
     assert exc.value.code == expected_code
 
 
+@pytest.mark.parametrize("stderr,code", [("401 Authentication required", "auth_failed"),
+                                         ("429 rate limit", "rate_limited"), ("", "protocol_error")])
+def test_empty_cli_response_preserves_failure_type_without_credentials(stderr, code):
+    with pytest.raises(wh.HeadlessError) as exc:
+        wh.parse_cli_output("", raw_stderr=stderr + " private-diagnostic",
+                            expected_batch_id="B1", expected_record_ids={"k1"})
+    assert exc.value.code == code
+    assert "private-diagnostic" not in str(exc.value)
+
+
 @pytest.mark.parametrize("require_verification", [True, False])
 def test_execute_batch_passes_long_utf8_stdin_freezes_digest_and_publishes_result(tmp_path: Path, monkeypatch, require_verification) -> None:
     bridge, state = _prepare_isolated_batch(tmp_path)
@@ -359,6 +369,41 @@ def test_execute_batch_passes_long_utf8_stdin_freezes_digest_and_publishes_resul
     bridge.load_results(state)
     categories = {item["input"]["试剂名称"]: item["result"]["物化特性类别"] for item in state["items"]}
     assert categories == {"示例试剂A": "易燃液体", "示例试剂B": "普通类"}
+
+
+def test_rejudge_consensus_needs_no_model_call(tmp_path, monkeypatch):
+    import shutil
+    from workbuddy_decision import finalize
+
+    (tmp_path / "config").mkdir()
+    for file in ("rules_structured.xlsx", "reagent_name_catalog.yaml"):
+        shutil.copy2(Path(__file__).resolve().parents[1] / "config" / file, tmp_path / "config" / file)
+    config = _make_fake_cli_env(tmp_path)
+    config.update(dispatch_mode="headless", rule_first={"enabled": True})
+    config["headless"].update(require_query_verification=False, model_solution_judgment=True)
+    bridge = WorkBuddyBridge(tmp_path, {"workbuddy": config})
+    bridge.publish_compact_rules()
+    records = [{"清单号": "SJ001", "_erp_record_id": "1", "试剂名称": "甲样品", "物化特性": "-"}]
+    old = bridge.prepare(records, compact=True)
+    old.update(dispatch_mode="headless", dispatch_state="submitted")
+    key = old["items"][0]["key"]
+    basis = dict(status="category_consensus", searched=False, source_url="", reason="候选同类",
+                 candidate_scope=dict(basis="identity_alternatives", complete=True),
+                 candidates=[dict(category="普通类", all_rules_checked=True,
+                                  rule_ids=["BUS-NOR-KNOWN-NOMATCH-001"]) for _ in range(2)])
+    finalize(bridge, old, [{"记录ID": key, "物化特性类别": "普通类",
+                            "判断依据": "身份核验：" + json.dumps(basis, ensure_ascii=False)}])
+    old.update(status="review_pending")
+    old["items"][0].update(status="review", error_code="MODEL_UNRESOLVED")
+    bridge.save(old)
+    bridge.request_review_rejudgment(old["batch_id"], [key], "重新核对")
+    state = bridge.prepare(records, compact=True)
+    monkeypatch.setattr(wh, "_pid_is_alive", lambda _: False)
+    runner = wh.WorkBuddyHeadless(config, popen_factory=lambda *a, **kw: pytest.fail("重复调用模型"))
+    assert runner.execute_batch(bridge, state)["model_rows"] == 0
+    bridge.load_results(state)
+    assert state["items"][0]["reused_consensus_batch"] == old["batch_id"]
+    assert state["items"][0]["result"]["物化特性类别"] == "普通类"
 
 
 def test_model_solution_reuses_exact_groups_without_program_search(tmp_path, monkeypatch):
@@ -1175,3 +1220,79 @@ def test_execute_batch_rejects_read_permission_denial_and_unverified_rule_read(t
     assert exc_no_read.value.code == "permission_denied"
     assert not (batch_dir / "judgments.json").exists()
     assert not (batch_dir / "result.xlsx").exists()
+
+
+
+def test_codebuddy_global_model_read_write_preserves_secrets_and_rejects_corrupt(tmp_path, monkeypatch):
+    import web_app
+    from fastapi.testclient import TestClient
+
+    creds_dir = tmp_path / ".codebuddy"
+    creds_dir.mkdir()
+    settings_file = creds_dir / "settings.json"
+    original = {
+        "env": {"CODEBUDDY_AUTH_TOKEN": "secret-token-xyz", "CODEBUDDY_INTERNET_ENVIRONMENT": "internal"},
+        "model": "glm-5.4",
+        "reasoningEffort": "high",
+        "trustedDirectories": ["D:/codex/reagent-approval-bot"],
+    }
+    settings_file.write_text(json.dumps(original, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    wb_cfg = {"headless": {"credentials_dir": str(creds_dir), "model": ""}}
+    monkeypatch.setattr(wh, "list_codebuddy_supported_models", lambda *_a, **_k: ["glm-5.4", "deepseek-v4-pro"])
+
+    read_res = wh.read_codebuddy_global_model(wb_cfg)
+    assert read_res["model"] == "glm-5.4"
+    assert read_res["supported_models"] == ["glm-5.4", "deepseek-v4-pro"]
+    assert "env" not in read_res
+    assert "secret-token-xyz" not in json.dumps(read_res)
+
+    parsed = wh.parse_codebuddy_supported_models(
+        "--model <model> Currently supported: (hy4std, glm-5.4, deepseek-v4-pro, glm-5.4)"
+    )
+    assert parsed == ["hy4std", "glm-5.4", "deepseek-v4-pro"]
+
+    with pytest.raises(wh.HeadlessError):
+        wh.write_codebuddy_global_model("--bad-flag", wb_cfg)
+
+    write_res = wh.write_codebuddy_global_model("deepseek-v4-pro", wb_cfg)
+    assert write_res["saved"] is True
+    assert write_res["previous_model"] == "glm-5.4"
+    updated = json.loads(settings_file.read_text(encoding="utf-8"))
+    assert updated["model"] == "deepseek-v4-pro"
+    assert updated["env"] == original["env"]
+    assert updated["reasoningEffort"] == "high"
+    assert updated["trustedDirectories"] == original["trustedDirectories"]
+
+    # Corrupted JSON must fail closed without overwriting existing file
+    settings_file.write_text("{broken json", encoding="utf-8")
+    with pytest.raises(ValueError, match="格式无效"):
+        wh.write_codebuddy_global_model("glm-5.4", wb_cfg)
+    assert settings_file.read_text(encoding="utf-8") == "{broken json"
+
+    # Web API CSRF, running lock, and roundtrip checks
+    settings_file.write_text(json.dumps(original, ensure_ascii=False, indent=2), encoding="utf-8")
+    monkeypatch.setattr(web_app, "load_settings", lambda: {"workbuddy": wb_cfg})
+    with TestClient(web_app.app, base_url="http://localhost:8000") as client:
+        assert client.get("/api/settings/codebuddy_global_model").json()["model"] == "glm-5.4"
+        assert client.post(
+            "/api/settings/codebuddy_global_model",
+            json={"model": "deepseek-v4-pro"},
+            headers={"Origin": "http://localhost:8000"},
+        ).status_code == 403
+        headers = {"Origin": "http://localhost:8000", "X-Reagent-CSRF": web_app.security.csrf_token}
+        monkeypatch.setattr(web_app.manager, "status", lambda: {"running": True})
+        assert client.post(
+            "/api/settings/codebuddy_global_model",
+            json={"model": "deepseek-v4-pro"},
+            headers=headers,
+        ).status_code == 409
+        monkeypatch.setattr(web_app.manager, "status", lambda: {"running": False})
+        resp = client.post(
+            "/api/settings/codebuddy_global_model",
+            json={"model": "deepseek-v4-pro"},
+            headers=headers,
+        )
+        assert resp.status_code == 200
+        assert resp.json()["model"] == "deepseek-v4-pro"
+        assert json.loads(settings_file.read_text(encoding="utf-8"))["env"] == original["env"]

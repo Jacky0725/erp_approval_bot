@@ -28,6 +28,32 @@ def setup(tmp_path):
     return bridge, state, rows
 
 
+def test_empty_token_repair_preserves_original_and_checks_identity(setup):
+    from workbuddy_evidence import record_unverified_judgments
+    bridge, state, rows = setup
+    logs = []
+    bridge.audit.info = logs.append
+    good = '身份核验：{"status":"input_only","reason":"按原名","source_url":"","searched":false,"verification_basis":"model_knowledge"}\n依据'
+    bad = good.replace(',"searched"', ',"","searched"')
+    rows[0]["判断依据"] = bad
+    rows[1]["判断依据"] = good
+    result = record_unverified_judgments(bridge, state, rows, [])
+    assert initial_checkpoint(bridge, state)[0][0]["判断依据"] == bad
+    assert result[0]["判断依据"].startswith(good + "\n")
+    assert rows[0]["判断依据"] == bad
+    assert [json.loads(log)["record_id"] for log in logs] == ["0"]
+    assert not identity_result_issue({}, "普通类", result[0]["判断依据"], require_query_verification=False)
+    assert identity_result_issue({}, "普通类", result[0]["判断依据"], require_query_verification=True)
+
+
+@pytest.mark.parametrize("extra", [',"verified_cas":"64-17-5"', ',"status":"input_only"',
+    ',"source_url":""', ',"source_ref":"local_identity"', ',""', ',"searched":true'])
+def test_ambiguous_header_is_not_repaired(extra):
+    from workbuddy_evidence import repair_input_basis
+    text = '身份核验：{"status":"input_only","reason":"原名","source_url":"","","searched":false' + extra + '}'
+    assert repair_input_basis(text) == text
+
+
 def test_missing_input_evidence_gets_one_group_but_individual_reclassification(setup):
     bridge, state, rows = setup
     calls = []

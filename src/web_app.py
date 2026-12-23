@@ -41,6 +41,7 @@ from web_runner import (
     ROOT_DIR,
     approval_summary,
     artifact_summary,
+    cockpit_metrics_summary,
     confirm_review_item,
     delete_conflicting_memory,
     delete_non_reusable_memory,
@@ -75,7 +76,7 @@ from reagent_page import normalize_todo_list_number
 from workbuddy_discovery import WorkBuddyConfigError, client_path, discover_clients
 from task_state_cleanup import clearance_issue, clearance_revision, clear_task_state
 from web_maintenance import operational_controls, quick_storage_benchmark
-from storage_maintenance import retention_preview
+from storage_maintenance import retention_preview, cleanup_closed_files
 
 
 SOURCE_ROOT = source_root()
@@ -88,7 +89,25 @@ load_dotenv(ENV_PATH, override=True)
 security = WebSecurity(ticket_ttl_seconds=60)
 maintenance_benchmark_lock = threading.Lock()
 update_operation_lock = threading.Lock()
-scheduler = ApprovalScheduler(root_dir=ROOT_DIR, settings_loader=load_settings, job_manager=manager)
+
+
+def _idle_cleanup():
+    if maintenance_benchmark_lock.locked() or update_operation_lock.locked():
+        return None
+    with manager._lock:
+        if manager.running or manager._shutting_down or manager._unsettled_workbuddy_startup():
+            return None
+        policy = load_settings().get("maintenance") or {}
+        if policy.get("auto_cleanup", True) is not True:
+            return {"disabled": True}
+        if TaskControl(ROOT_DIR).has_unsettled_recovery():
+            return None
+        return cleanup_closed_files(ROOT_DIR, snapshot_days=policy.get("snapshot_days", 30),
+                                    log_days=policy.get("log_days", 90), preview=False)
+
+
+scheduler = ApprovalScheduler(root_dir=ROOT_DIR, settings_loader=load_settings, job_manager=manager,
+                              idle_cleanup=_idle_cleanup)
 dingtalk_stream_bot = DingTalkStreamBot(
     settings_loader=load_settings,
     job_manager=manager,
@@ -215,6 +234,7 @@ def dashboard_context(request: Request, active_page: str) -> dict:
     runtime = runtime_config_snapshot()
     status = manager.status()
     approval = approval_summary() if active_page in {"overview", "suggestions"} else {"exists": False, "rows": 0, "categories": {}, "manual_review": 0, "preview": []}
+    cockpit = cockpit_metrics_summary() if active_page == "overview" else {}
     review_queue = review_queue_summary() if active_page in {"overview", "review"} else {"exists": False, "rows": 0, "pending": 0, "preview": [], "list_numbers": []}
     artifacts = artifact_summary() if active_page == "artifacts" else []
     return {
@@ -226,6 +246,7 @@ def dashboard_context(request: Request, active_page: str) -> dict:
         "runtime": runtime,
         "status": status,
         "approval": approval,
+        "cockpit": cockpit,
         "artifacts": artifacts,
         "review_queue": review_queue,
         "todo_tasks": todo_tasks_summary(),
@@ -340,6 +361,11 @@ def api_health() -> JSONResponse:
 @app.get("/api/approval_summary")
 def api_approval_summary() -> JSONResponse:
     return JSONResponse(approval_summary())
+
+
+@app.get("/api/cockpit_metrics")
+def api_cockpit_metrics() -> JSONResponse:
+    return JSONResponse(cockpit_metrics_summary())
 
 
 @app.get("/api/data_health")
@@ -621,6 +647,7 @@ def api_retention_preview(keep_days: Annotated[int, Query(ge=1, le=3650)] = 90,
                           keep_backups: Annotated[int, Query(ge=1, le=100)] = 10) -> JSONResponse:
     report = retention_preview(ROOT_DIR, keep_days=keep_days, keep_backups=keep_backups)
     return JSONResponse({"mode": "preview_only", "keep_days": keep_days, "keep_backups": keep_backups,
+                         "last_cleanup": scheduler.last_cleanup,
                          "candidate_count": len(report["candidates"]), "candidate_bytes": report["candidate_bytes"],
                          "protected_count": len(report["protected"]), "candidates": report["candidates"][:50],
                          "excluded_directories": report["excluded_directories"]})
@@ -641,6 +668,39 @@ def api_storage_benchmark() -> JSONResponse:
         maintenance_benchmark_lock.release()
 
 
+@app.get("/api/settings/codebuddy_global_model")
+async def api_get_codebuddy_global_model(refresh: bool = False) -> JSONResponse:
+    from workbuddy_headless import read_codebuddy_global_model
+
+    workbuddy_cfg = load_settings().get("workbuddy") or {}
+    payload = await run_in_threadpool(
+        lambda: read_codebuddy_global_model(workbuddy_cfg, force_refresh=refresh)
+    )
+    return JSONResponse(payload)
+
+
+@app.post("/api/settings/codebuddy_global_model")
+async def api_set_codebuddy_global_model(request: Request) -> JSONResponse:
+    from workbuddy_headless import HeadlessError, write_codebuddy_global_model
+
+    if manager.status().get("running"):
+        raise HTTPException(
+            status_code=409,
+            detail="当前自动化任务正在运行，请等待结束后再修改 CodeBuddy 全局模型。",
+        )
+    try:
+        body = await request.json()
+    except (ValueError, TypeError) as error:
+        raise HTTPException(status_code=400, detail="请求体必须是有效的 JSON。") from error
+    model_name = body.get("model", "") if isinstance(body, dict) else ""
+    workbuddy_cfg = load_settings().get("workbuddy") or {}
+    try:
+        result = await run_in_threadpool(write_codebuddy_global_model, model_name, workbuddy_cfg)
+    except (HeadlessError, ValueError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return JSONResponse(result)
+
+
 @app.post("/api/settings")
 def api_settings(
     workbuddy_config_present: Annotated[str, Form()] = "",
@@ -651,6 +711,8 @@ def api_settings(
     workbuddy_headless_enabled: Annotated[str, Form()] = "",
     workbuddy_headless_auto_pass_enabled: Annotated[str, Form()] = "",
     workbuddy_headless_model: Annotated[str, Form()] = "",
+    workbuddy_max_workers: Annotated[str, Form()] = "",
+    workbuddy_rules_mode: Annotated[str, Form()] = "",
     erp_url: Annotated[str, Form()] = "",
     erp_username: Annotated[str, Form()] = "",
     erp_password: Annotated[str, Form()] = "",
@@ -725,6 +787,9 @@ def api_settings(
     adopt_llm_second_opinion_when_rule_unresolved: Annotated[str, Form()] = "",
     maintenance_config_present: Annotated[str, Form()] = "",
     audit_log_max_mib: Annotated[str, Form()] = "",
+    auto_cleanup: Annotated[str, Form()] = "",
+    snapshot_days: Annotated[str, Form()] = "",
+    log_days: Annotated[str, Form()] = "",
 ) -> JSONResponse:
     if approval_pipeline_version.strip().lower() not in {"", "v1"}:
         raise HTTPException(status_code=400, detail="审批链路已固定为 V1，V2/V3 已停用。")
@@ -735,7 +800,8 @@ def api_settings(
                 "enable_llm_manual_review_advice": normalize_checkbox(enable_llm_manual_review_advice),
                 "llm_manual_review_advice_mode": llm_manual_review_advice_mode,
                 "adopt_llm_second_opinion_when_rule_unresolved": normalize_checkbox(adopt_llm_second_opinion_when_rule_unresolved),
-                "maintenance_config_present": maintenance_config_present, "audit_log_max_mib": audit_log_max_mib}
+                "maintenance_config_present": maintenance_config_present, "audit_log_max_mib": audit_log_max_mib,
+                "auto_cleanup": auto_cleanup, "snapshot_days": snapshot_days, "log_days": log_days}
     try:
         operational_controls(controls)
     except ValueError as error:
@@ -749,7 +815,9 @@ def api_settings(
                 **({"workbuddy_dispatch_mode": workbuddy_dispatch_mode,
                     "workbuddy_headless_enabled": normalize_checkbox(workbuddy_headless_enabled),
                     "workbuddy_headless_auto_pass_enabled": normalize_checkbox(workbuddy_headless_auto_pass_enabled),
-                    "workbuddy_headless_model": workbuddy_headless_model}
+                    "workbuddy_headless_model": workbuddy_headless_model,
+                    "workbuddy_max_workers": workbuddy_max_workers,
+                    "workbuddy_rules_mode": workbuddy_rules_mode}
                    if workbuddy_dispatch_mode else {})}
                if normalize_checkbox(workbuddy_config_present) == "true" else {}),
             "erp_url": erp_url,
@@ -974,14 +1042,17 @@ async def api_run_prepare(request: Request) -> JSONResponse:
 def workbuddy_run_size(options: dict[str, str]) -> dict[str, str]:
     from workbuddy_bridge import WEB_BATCH_TIMEOUTS, web_batch_sizes
 
-    size = options.get("workbuddy_batch_size", "20" if options.get("action") == "workbuddy_loop" else None)
-    if size is None:
+    size = options.get("workbuddy_batch_size")
+    if size is None and options.get("action") != "workbuddy_loop":
         return {}
+    config = load_settings().get("workbuddy") or {}
+    accepted = web_batch_sizes(config)
+    if size is None:
+        default = config.get("batch_size", 20)
+        size = str(default if default in accepted else 20)
     if size not in {"20", "30", "50"}:
         raise HTTPException(status_code=422, detail="WorkBuddy 每批只能选择 20、30 或 50 条。")
     amount = int(size)
-    config = load_settings().get("workbuddy") or {}
-    accepted = web_batch_sizes(config)
     canary = config.get("batch_size_canary") or {}
     trial = (
         amount not in accepted and config.get("fixed_result_writer") is True
@@ -1187,6 +1258,114 @@ async def api_review_llm_advice(request: Request) -> JSONResponse:
     return JSONResponse(result)
 
 
+@app.post("/api/workbuddy/manual/refresh")
+def refresh_manual_workbuddy_rows():
+    from playwright.sync_api import Error as PlaywrightError
+    from workbuddy_bridge import WorkBuddyBridge
+    from workbuddy_manual import refresh_reviews
+    bridge = WorkBuddyBridge(ROOT_DIR, load_settings())
+    try:
+        checked = refresh_reviews(bridge)
+    except (ValueError, RuntimeError, OSError, KeyError, TypeError, PlaywrightError) as error:
+        raise HTTPException(503, "ERP 回查未完成，请检查登录、网络及任务占用后重试。") from error
+    return {**manual_workbuddy_rows(), "checked": checked}
+
+
+def _manual_write_enabled(bridge):
+    return (bridge.config.get("write_enabled") is True
+            and bridge.settings.get("app", {}).get("dry_run", True) is False
+            and normalize_checkbox(os.getenv("APP_DRY_RUN") or os.getenv("DRY_RUN") or "false") != "true")
+
+
+@app.get("/api/workbuddy/manual")
+def manual_workbuddy_rows():
+    from category_mapper import erp_property_options
+    from workbuddy_bridge import WorkBuddyBridge, review_can_be_rejudged
+    from workbuddy_manual import review_candidates
+    bridge = WorkBuddyBridge(ROOT_DIR, load_settings())
+    rows = []
+    models = {}
+    unchecked = []
+    queued = 0
+    requested = None
+    for batch, item, observation in review_candidates(bridge):
+        bid = batch["batch_id"]
+        identity = item["input"]
+        if observation.get("status") != "pending":
+            unchecked.append({"number": identity["试剂清单号"], "seq": identity["序号"],
+                              "reason": {"identity_changed": "原明细已变更，请核实 ERP",
+                                         "not_visible": "原清单或明细在 ERP 已不存在/不可见（无需写入）",
+                                         "query_error": "上次回查未成功"}
+                                         .get(observation.get("status"), "尚未回查")})
+            continue
+        if requested is None:
+            requested = bridge._requested_rejudgments(hashlib.sha256(bridge.rules_path().read_bytes()).hexdigest())
+        if (bid, item["key"]) in requested:
+            queued += 1
+            continue
+        if bid not in models:
+            models[bid] = {}
+            path = bridge.batch_path(batch) / "rule_decisions.json"
+            if batch.get("rule_decisions_sha256") and path.is_file():
+                data = path.read_bytes()
+                if hashlib.sha256(data).hexdigest() == batch["rule_decisions_sha256"]:
+                    saved = json.loads(data)
+                    models[bid] = {d["record_id"]: d for d in saved["decisions"]}
+        decision = models[bid].get(item["key"], {})
+        rule = decision.get("rule_result") or {}
+        reason = item.get("detail", "").split("本地正式规则判定：")[0].strip()
+        if decision.get("decision_origin") == "rule_engine_review" and rule.get("reason"):
+            reason = rule["reason"]
+        elif decision.get("decision_origin") == "higher_model_hazard_without_rule_proof":
+            reason = "AI 建议的危险类别优先级更高，缺少可核对的原文依据。请核实资料后再选择类别。"
+        elif reason.startswith("身份核验："):
+            from workbuddy_evidence import raw_assessment
+            reason = raw_assessment(reason).get("reason") or "身份核验信息不完整，请核对原始标签。"
+        rows.append(dict(batch=bid, key=item["key"], number=identity["试剂清单号"], seq=identity["序号"],
+                         name=identity["试剂名称"], cas=identity.get("CAS号", ""),
+                         checked_at=observation.get("checked_at"),
+                         can_rejudge=review_can_be_rejudged(batch, item, explicitly_requested=True),
+                         has_decision=bool(decision),
+                         model=decision.get("model_category"), local=rule.get("final_category"),
+                         reason=reason[-320:]))
+    return {"rows": rows, "categories": sorted(erp_property_options(bridge.settings)),
+            "unchecked": unchecked, "queued": queued, "running": manager.running,
+            "write_enabled": _manual_write_enabled(bridge),
+            "recovery": TaskControl(ROOT_DIR).has_unsettled_recovery()}
+
+
+@app.post("/api/workbuddy/manual/prepare")
+@app.post("/api/workbuddy/manual")
+async def manual_workbuddy_save(request: Request):
+    from workbuddy_bridge import WorkBuddyBridge
+    from workbuddy_manual import choices
+    data = await request.json()
+    if not isinstance(data, dict) or not isinstance(data.get("library"), bool):
+        raise HTTPException(400, "无效的复核参数。")
+    payload = {"rows": data.get("rows"), "library": data["library"]}
+    if manager.running or TaskControl(ROOT_DIR).has_unsettled_recovery():
+        raise HTTPException(409, "任务运行中或等待恢复，请稍后再确认。")
+    bridge = WorkBuddyBridge(ROOT_DIR, load_settings())
+    if not _manual_write_enabled(bridge):
+        raise HTTPException(403, "当前为测试模式或 WorkBuddy 写入未开启。")
+    try:
+        with bridge.exclusive():
+            selected = choices(bridge, payload["rows"])
+    except (ValueError, RuntimeError) as error:
+        raise HTTPException(409, str(error)) from error
+    if request.url.path.endswith("/prepare"):
+        return security.issue_ticket("manual_workbuddy", payload)
+    security.consume_ticket(str(data.get("ticket", "")), "manual_workbuddy", payload)
+    numbers = sorted({item["input"]["试剂清单号"] for _, item, _ in selected})
+    return manager.start("workbuddy_import", {
+        "TARGET_LIST_NUMBERS": ",".join(numbers), "PROCESS_ALL_TODOS": "false",
+        "AUTO_PASS": "false", "WORKBUDDY_AUTO_PASS": "false",
+        "APPROVAL_WRITE_MODE": "generate_library" if payload["library"] else "multi_page",
+        "ERP_WRITE_BACKEND": "api_write_with_web_verify",
+        "WORKBUDDY_MANUAL_ROWS": json.dumps(payload["rows"], ensure_ascii=False),
+    })
+
+
 @app.post("/api/workbuddy/rejudge_review")
 async def api_workbuddy_rejudge_review(request: Request) -> JSONResponse:
     """Queue an explicit local rejudgment request, not an ERP operation."""
@@ -1203,6 +1382,10 @@ async def api_workbuddy_rejudge_review(request: Request) -> JSONResponse:
             raise HTTPException(status_code=409, detail="任务正在运行或等待恢复，不能重新判定。")
         bridge = WorkBuddyBridge(ROOT_DIR, load_settings())
         try:
+            from workbuddy_manual import available
+            eligible = {i["key"] for b, i in available(bridge) if b["batch_id"] == payload["batch_id"]}
+            if not set(payload["record_keys"]).issubset(eligible):
+                raise ValueError("复核记录已变化，请刷新 ERP 状态后重新选择。")
             result = bridge.request_review_rejudgment(payload["batch_id"], payload["record_keys"], payload["reason"])
         except (ValueError, RuntimeError) as error:
             raise HTTPException(status_code=409, detail=str(error)) from error

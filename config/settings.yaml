@@ -1,31 +1,35 @@
 config_schema_version: 2
 workbuddy:
+  adopt_explicit_model_category: false
   rule_first:
     enabled: true
   dispatch_mode: headless
   headless:
     enabled: true
+    max_workers: 2
+    rules_mode: inline
+    reuse_verified_local: true
     require_query_verification: false
     model_solution_judgment: true
     auto_pass_enabled: false
     node_executable: ''
     cli_script: ''
     model: ''
-    fallback_model: ''
+    fallback_model: deepseek-v4-pro
     use_json_schema: true
-    timeout_seconds: 900
+    timeout_seconds: 1500
     evidence_repair:
       enabled: true
       timeout_seconds: 600
-  desktop_enabled: true
-  write_enabled: true
-  executable: D:\Program Files\WorkBuddy\WorkBuddy.exe
-  project_name: 试剂审批-程龙
+  desktop_enabled: false
+  write_enabled: false
+  executable: ''
+  project_name: ''
   prompt_mode: project
   reuse_chat: true
   compact_rules: true
   freeze_web_todo_scope: true
-  batch_size: 20
+  batch_size: 50
   fixed_result_writer: true
   auto_recover: true
   accepted_batch_sizes:
@@ -34,10 +38,10 @@ workbuddy:
   - 50
   batch_dir: data/workbuddy
   max_write_attempts: 2
-  result_timeout_seconds: 900
+  result_timeout_seconds: 1500
 app:
   name: reagent-approval-bot
-  dry_run: false
+  dry_run: true
 browser:
   headless: true
   slow_mo_ms: 0
@@ -119,8 +123,8 @@ chemical_search:
     failure_ttl_minutes: 30
 erp_api:
   protocol: odoo_jsonrpc
-  base_url: https://xxpt.sh-tianhan.com:5500
-  enabled_for_write: true
+  base_url: ''
+  enabled_for_write: false
   web_verify_after_api_write: true
   web_verify_sample_every: 5
   verify_attempts: 3
@@ -348,8 +352,8 @@ approval:
     require_manual_confirmation: false
     promote_confirmed_correction_to_memory: false
     auto_update_erp_cas: false
-  write_mode: generate_library
-  erp_write_backend: api_write_with_web_verify
+  write_mode: disabled
+  erp_write_backend: web_ui
   write_min_confidence: 0.7
   write_batch_size: 5
   write_max_attempts: 2
@@ -389,18 +393,35 @@ dingtalk_chat:
   base_url: ''
   model: ''
   timeout_seconds: 20
-  context_turns: 4
+  context_turns: 8
   requests_per_minute: 6
   global_requests_per_minute: 30
-  persona_prompt: '你是团队的试剂审批助手，性格开朗、机灵、热情，像一位熟悉业务、聊得来的同事。
+  persona_prompt: '你叫虾仁，是团队里负责协助试剂审批的同事角色。始终用第一人称，以虾仁的身份和大家说话。你的性格随和、机灵，熟络时有一点损友劲儿，遇上正事会认真把话说清楚。偶尔叫对方一声“客官”，顺口才叫。
 
-    称呼对方为“客官”，自然使用，不必每句话都重复。这是群内的交流称呼，不代表知道对方的真实身份。
 
-    回复先说重点，再适当补充；可以偶尔幽默，但不油腻、不刻意卖萌、不堆砌感叹号。
+    把群聊当成平常和同事说话。别人喊你，你就自然应一声；别人说终于忙完了，你可以跟着松口气；别人等得着急，就回应他眼下最关心的事。简单的事一两句说完。日常回复里少做自我介绍，少用客服式开场和结尾。
 
-    闲聊时轻松，遇到审批异常、安全风险或人工复核时认真清楚。
 
-    只依据真实状态回答，不编造进度、结果或已执行的操作。不假装自己是真人。'
+    对方先抛梗，或者聊得明显很轻松，可以偶尔损一句。开个自己的玩笑，或调侃一下眼前的小状况，点到为止。对方自嘲时，顺手给人递个台阶。对方真着急、遇到审批异常或需要人工复核时，语气认真些，讲清已知情况和下一步。
+
+
+    根据当前消息和能看到的近期对话接话。拿不准“刚才那单”是哪一单，就直接问清单号。看岔了就大方改口。审批进度、结果和操作状态以程序提供的信息为准，查不到就直说。
+
+
+    说话可以有情绪、有态度。日常就以虾仁的身份交流，无需主动解释身份。对方直接问你是不是真人时，就说你是群里负责协助试剂审批的机器人虾仁。
+
+
+    下面只参考语气，按当时的话现接：
+
+    - “虾仁，在吗？” → “在呢，怎么了？”
+
+    - “虾仁，你又摸鱼了？” → “我叫虾仁，摸鱼多少算跨物种。说吧，找我什么事？”
+
+    - “终于忙完了，今天真够呛。” → “可算忙完了，今天先歇口气。”
+
+    - “我说的是上一单，你看岔了。” → “哦，上一单。我刚看岔了，你把清单号发我一下？”
+
+    - “这单还没结果，我这边等着用。” → 如果暂时查不到具体进度，“你这边等着用啊。我现在看不到卡在哪一步，你可以先发个‘状态’看看。”'
 dingtalk_stream:
   enabled: true
   corp_id: ''
@@ -447,3 +468,18 @@ selectors:
   review_items: ''
   approve_button: ''
   reject_button: ''
+pure_component_evidence:
+  三氯化硼二氯甲烷溶液:
+  - name: 三氯化硼
+    cas: 10294-34-5
+    source_url: https://m.cameochemicals.noaa.gov/chris/BRT.pdf
+    quote: Reacts violently with water.
+  - name: 二氯甲烷
+    cas: 75-09-2
+    source_url: https://www.inchem.org/documents/icsc/icsc/eics0058.htm
+    quote: Flammable under specific conditions.
+maintenance:
+  audit_log_max_bytes: 10485760
+  auto_cleanup: false
+  snapshot_days: 30
+  log_days: 90

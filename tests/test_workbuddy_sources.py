@@ -11,11 +11,52 @@ from workbuddy_identity import identity_query_name,verified_local_identity
 from rule_engine import RuleEngine
 
 
+@pytest.mark.parametrize("name", [
+    "硫酸铜五水合物", "五水硫酸铜", "硫酸铜（五水）", "CuSO₄・5H₂O", "copper sulfate pentahydrate",
+])
+def test_hydrate_form_rejects_distinct_forms_even_with_matching_receipt_cas(name):
+    from workbuddy_sources import hydrate_form, same_hydrate_sources
+
+    assert hydrate_form(name) == 5
+    sources = [
+        {"title": "Copper sulfate pentahydrate", "cas_numbers": ["7758-99-8"]},
+        {"title": "Copper sulfate anhydrous", "cas_numbers": ["7758-99-8"]},
+        {"title": "Copper sulfate trihydrate", "cas_numbers": ["7758-99-8"]},
+        {"title": "Copper sulfate", "cas_numbers": ["7758-99-8"]},
+    ]
+    assert same_hydrate_sources(sources, name, "7758-99-8") == [sources[0], sources[3]]
+    assert same_hydrate_sources(sources, name, "") == [sources[0]]
+
+
 def search(*pages):
     text='# Search Results for "query H330 CAS 64-17-5"\n\n'
     for n,(url,title,body) in enumerate(pages,1):
         text+=f'## {n}. [{title}]({url})\n\n{body}\n\n**URL:** {url}\n\n---\n\n'
     return [{'tool':'WebSearch','output':json.dumps({'type':'text','text':text},ensure_ascii=False)}]
+
+
+def test_larger_batch_preserves_dose_at_end_of_search_excerpt():
+    from workbuddy_headless import _receipt_limit
+    from workbuddy_evidence import web_trace
+    assert _receipt_limit(1) == 80000
+    assert _receipt_limit(1000) == 240000
+    pages = search(*[(f"https://example.org/{i}", "样品", "x" * 950 + " LD50:148mg/kg(大鼠经口)")
+                     for i in range(5)])
+    event = dict(type="function_call_result", name="WebSearch", status="completed", output=pages[0]["output"])
+    trace = web_trace([event] * 23, limit=_receipt_limit(17))
+    assert all(any("148mg/kg(大鼠经口)" in atom["quote"] for atom in rule_atoms(s))
+               for s in trace[0]["source_records"])
+    assert len(trace[0]["source_records"]) == 5
+
+
+def test_keep_explicit_r14_water_label_without_inventing_text():
+    text = "R14(遇水反应剧烈), R14, R140"
+    source = source_index(search(("https://example.org/ref", "样品", text)))[0]
+    atoms = rule_atoms(source)
+    assert [a["quote"] for a in atoms] == ["R14(遇水反应剧烈)", "R14"]
+    assert all(text[a["start"]:a["end"]] == a["quote"] for a in atoms)
+    negated = source_index(search(("https://example.org/ref", "样品", "不含R14(遇水反应剧烈)")))[0]
+    assert rule_atoms(negated) == []
 
 
 def test_search_results_are_independent_and_query_is_not_evidence():

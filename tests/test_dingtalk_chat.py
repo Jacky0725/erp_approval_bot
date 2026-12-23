@@ -140,7 +140,8 @@ def test_missing_identity_and_secret_input_never_reach_model(harness, monkeypatc
 def test_history_isolated_bounded_and_clearable(harness):
     h = harness
     h.resolver.return_value = {"intent": "chat", "reply": "你好"}
-    h.service.handle_text("第一条", session_key=KEY)
+    assert h.service.handle_text("第一条", session_key=KEY) == "你好"
+    h.manager.start.assert_not_called()
     h.service.handle_text("第二条", session_key=KEY)
     assert h.resolver.call_args.args[2][0]["content"] == "第一条"
     h.service.handle_text("第三条", session_key=("group-a", "user-b"))

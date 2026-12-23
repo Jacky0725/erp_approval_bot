@@ -228,6 +228,8 @@ class ApprovalScheduler:
     _last_run_at: str = ""
     _last_result: str = ""
     _last_message: str = ""
+    idle_cleanup: Any = None
+    last_cleanup: dict = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.state_path is None:
@@ -290,7 +292,25 @@ class ApprovalScheduler:
                 )
             if should_run:
                 self.trigger_due_run()
+            elif self.idle_cleanup:
+                self._maintain_if_due()
             self._stop_event.wait(15)
+
+    def _maintain_if_due(self) -> None:
+        today = datetime.now().date().isoformat()
+        if self.last_cleanup.get("day") == today:
+            return
+        try:
+            result = self.idle_cleanup()
+            if result is None:  # Busy, retry at the next idle tick.
+                return
+            with self._lock:
+                self.last_cleanup = {**result, "day": today}
+                self._persist_state()
+        except Exception as exc:
+            import logging
+            self.last_cleanup = {"day": today, "error": type(exc).__name__}
+            logging.getLogger(__name__).exception("Idle cleanup failed")
 
     def trigger_due_run(self) -> dict[str, Any]:
         with self._lock:
@@ -378,6 +398,8 @@ class ApprovalScheduler:
         self._last_run_at = str(payload.get("last_run_at") or "")
         self._last_result = str(payload.get("last_result") or "")
         self._last_message = str(payload.get("last_message") or "")
+        if isinstance(payload.get("last_cleanup"), dict):
+            self.last_cleanup = payload["last_cleanup"]
 
     def _persist_state(self) -> None:
         path = self.state_path
@@ -388,6 +410,7 @@ class ApprovalScheduler:
             "last_run_at": self._last_run_at,
             "last_result": self._last_result,
             "last_message": self._last_message,
+            "last_cleanup": self.last_cleanup,
             "next_run_at": self._next_run_at.isoformat(timespec="seconds") if self._next_run_at else "",
         }
         atomic_write_text(path, yaml.safe_dump(payload, allow_unicode=True, sort_keys=False))

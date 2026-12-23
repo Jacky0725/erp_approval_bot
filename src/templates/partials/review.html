@@ -1,3 +1,12 @@
+    <div class="triage-toolbar" role="navigation" aria-label="核验中心分段切换">
+      <div class="seg-tabs">
+        <a class="seg-tab" href="/suggestions">审批建议</a>
+        <a class="seg-tab active" href="/review" aria-current="page">人工复核 <span class="seg-count">{{ review_queue.pending|default(0) }}</span></a>
+        <a class="seg-tab" href="#wbManual">WorkBuddy 分类复核 <span id="wbTabCount" class="seg-count">…</span></a>
+      </div>
+      <span class="kbd-hint">快捷键：<kbd>↑</kbd> <kbd>↓</kbd> 切换记录</span>
+    </div>
+
     <section class="review-page" id="review">
       <header class="review-page-header">
         <div>
@@ -7,6 +16,24 @@
         <span id="reviewVisibleCount" class="review-count">显示 0 条</span>
       </header>
 
+      <details id="wbManual">
+        <summary>WorkBuddy 分类复核 <span id="wbManualCount"></span></summary>
+        <div class="review-toolbar">
+          <button type="button" id="wbRefresh">刷新 ERP 状态</button>
+          <button type="button" id="wbRejudge" disabled>申请 AI 重新判定</button>
+          <button type="button" id="wbSave" class="primary" disabled>确认并保存分类</button>
+          <button type="button" id="wbLibrary" disabled>确认并保存分类及生成试剂库</button>
+        </div>
+        <p id="wbHint"></p>
+        <p role="status" id="wbMessage"></p>
+        <details id="wbUnchecked" hidden><summary></summary><ul></ul></details>
+        <div class="table-wrap" id="wbTable" hidden>
+          <table>
+            <thead><tr><th>选择</th><th>清单 / 序号</th><th>试剂 / CAS</th><th>AI 建议</th><th>本地规则</th><th>复核原因</th><th>最终类别</th></tr></thead>
+            <tbody id="wbManualRows"></tbody>
+          </table>
+        </div>
+      </details>
       <div class="review-toolbar">
         <label>
           清单号
@@ -17,7 +44,6 @@
         <button type="button" id="reviewTimeSort" class="table-sort">
           最近更新 <span id="reviewSortIcon" aria-hidden="true">↓</span>
         </button>
-        <span class="kbd-hint">快捷键：<kbd>↑</kbd> <kbd>↓</kbd> 切换记录</span>
       </div>
       <p id="reviewProgress" class="review-progress" role="status" tabindex="-1" hidden></p>
 

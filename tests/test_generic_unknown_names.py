@@ -20,7 +20,7 @@ def engine():
 
 @pytest.mark.parametrize('name', ['未知白色粉末', '未知固体', '未知液体', '某种粉末', '绿色固体',
                                   '无色液体', '有机物', '某种盐类', '粉末', '固体', '液体',
-                                  '某种有机物', '白色结晶性粉末', '未知氨基酸', '标签不清', '无法辨识', '标签腐烂', '无标签'])
+                                  '某种有机物', '白色结晶性粉末', '未知样品（疑似氨基酸）', '标签不清', '无法辨识', '标签腐烂', '无标签'])
 def test_generic_or_explicit_unknown_is_local_unknown_without_search(engine, name):
     assert direct_unknown_name_reason(name)
     assert unknown_reagent_name_reason(name)
