@@ -6,6 +6,7 @@ import pandas as pd
 import pytest
 
 from workbuddy_bridge import WorkBuddyBridge, RESULT_COLUMNS
+from reagent_memory import ReagentMemory
 
 
 @pytest.fixture
@@ -41,10 +42,14 @@ def test_conflicting_results_block_before_new_writes_across_batches(bridge, sepa
     else:
         state = bridge.prepare([row(1), row(2)])
         load_results(bridge, state, ['普通类', '特殊酸'])
-    client, memory = Mock(), Mock()
+    client = Mock()
+    memory = ReagentMemory(bridge.root_dir, bridge.settings)
     bridge.process(state, client, memory, dry_run=False)
     client.save_physicochemical_property_by_id.assert_not_called()
-    memory.record_workbuddy_result.assert_not_called()
+    client.generate_reagent_library_by_id.assert_not_called()
+    saved = memory.list_records()
+    assert len(saved) == len(state["items"])
+    assert all(r["conflict"] and r["need_manual_review"] and not r["reusable"] for r in saved)
     assert all(i['error_code'] == 'DUPLICATE_CATEGORY_CONFLICT' for i in state['items'])
 
 
