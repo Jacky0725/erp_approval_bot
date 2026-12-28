@@ -628,7 +628,7 @@ class ApprovalFlowMixin:
                         library = (item.get("library") or {}).get("status")
                         counts[2] += library in {"created_verified", "existing_unchanged"}
                         counts[3] += bool(state.get("generate_library") and item.get("status") == "saved"
-                                          and library not in {"created_verified", "existing_unchanged"})
+                                          and library not in {"created_verified", "existing_unchanged", "skipped_list_approved"})
                     from dingtalk_readonly import record
                     record(self.root_dir, "batches", state["batch_id"], batch_counts)
                 if dry_run:

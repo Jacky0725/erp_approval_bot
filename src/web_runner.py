@@ -2847,7 +2847,10 @@ def coerce_float(value: str, fallback: Any) -> float:
 def cockpit_metrics_summary(root_dir: Path = ROOT_DIR) -> dict[str, Any]:
     """Read-only cached operational KPIs for the overview cockpit."""
     today_dt = datetime.now().date()
-    days = [today_dt - timedelta(days=offset) for offset in range(14, -1, -1)]
+    month_index = today_dt.year * 12 + (today_dt.month - 1) - 5
+    six_month_start = datetime(month_index // 12, month_index % 12 + 1, 1).date()
+    span_days = (today_dt - six_month_start).days + 1
+    days = [six_month_start + timedelta(days=offset) for offset in range(span_days)]
     trend_map: dict[str, dict[str, Any]] = {
         day.isoformat(): {"iso": day.isoformat(), "date": day.strftime("%m-%d"), "approved": 0, "review": 0}
         for day in days
@@ -2931,7 +2934,7 @@ def cockpit_metrics_summary(root_dir: Path = ROOT_DIR) -> dict[str, Any]:
         return stats
 
     if memory_path.exists():
-        cached = cached_file_payload(f"cockpit_memory:{today_iso}", memory_path, _load_memory_stats)
+        cached = cached_file_payload(f"cockpit_memory_v2:{today_iso}", memory_path, _load_memory_stats)
     else:
         cached = _load_memory_stats()
 
@@ -2941,7 +2944,8 @@ def cockpit_metrics_summary(root_dir: Path = ROOT_DIR) -> dict[str, Any]:
     total_reuses = int(cached.get("total_reuses", 0))
     today_count = int(cached.get("today_count", 0))
     memory_categories = dict(cached.get("categories") or {})
-    trend_15d = [dict(cached.get("trend", {}).get(day.isoformat(), trend_map[day.isoformat()])) for day in days]
+    trend_180d = [dict(cached.get("trend", {}).get(day.isoformat(), trend_map[day.isoformat()])) for day in days]
+    trend_15d = trend_180d[-15:]
 
     approval = approval_summary(root_dir)
     review_queue = review_queue_summary(root_dir)
@@ -2971,6 +2975,7 @@ def cockpit_metrics_summary(root_dir: Path = ROOT_DIR) -> dict[str, Any]:
         "write_success": write_success,
         "write_failure": write_failure,
         "write_success_rate": write_success_rate,
+        "trend_180d": trend_180d,
         "trend_15d": trend_15d,
         "trend_7d": trend_15d[-7:],
         "categories": categories,

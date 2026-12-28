@@ -20,6 +20,7 @@ _SCHEMA_CACHE: dict[tuple[int, str], tuple[int, int, int]] = {}
 
 RAW_NAME_KEY = "\u8bd5\u5242\u540d\u79f0"
 UNKNOWN_NAME_ONLY = "[仅原名复用未知分类]"
+WORKBUDDY_CATEGORY_ONLY = "[仅按原名复用类别]"
 CAS_KEY = "CAS\u53f7"
 FINAL_CATEGORY_KEY = "\u6700\u7ec8\u5efa\u8bae\u7c7b\u522b"
 CONFIDENCE_KEY = "\u7f6e\u4fe1\u5ea6"
@@ -50,7 +51,7 @@ class ReagentMemory:
 
     @staticmethod
     def can_reuse_unknown(row, raw_name, cas="", record=None):
-        """Only explicitly reviewed category-only rows with unchanged input."""
+        """Match an explicitly scoped Unknown decision against the same unqualified name."""
         record = record or {}
         from reagent_name_rules import known_family_rule
         if known_family_rule(raw_name):
@@ -59,12 +60,26 @@ class ReagentMemory:
                    "成分", "浓度", "溶剂", "备注", "composition", "concentration", "solvent")
         return bool(
             row["final_category"] == UNKNOWN_CATEGORY and str(row["source"]).startswith("workbuddy:")
-            and str(row["reason"] or "").startswith(UNKNOWN_NAME_ONLY)
+            and str(row["reason"] or "").startswith((UNKNOWN_NAME_ONLY, WORKBUDDY_CATEGORY_ONLY))
             and raw_name and raw_name.strip() == row["raw_name"]
             and not row["cas"] and not ReagentMemory._norm_cas(cas)
             and not any(ReagentMemory._norm_cas(record.get(k)) for k in ("CAS号", "cas_code", "cas"))
             and not any(record.get(k) for k in details)
             and (not record.get("type") or record["type"] == row["specification"])
+        )
+
+    @staticmethod
+    def matches_workbuddy_category(row, raw_name, cas="", record=None):
+        record = record or {}
+        from workbuddy_aqueous import formulation_spec
+
+        return bool(
+            raw_name and raw_name.strip() == row["raw_name"]
+            and not row["cas"] and not ReagentMemory._norm_cas(cas)
+            and not any(ReagentMemory._norm_cas(record.get(k)) for k in ("CAS号", "cas_code", "cas"))
+            and not formulation_spec(record)
+            and not any(record.get(k) for k in ("desc", "配方", "成分", "浓度", "溶剂", "备注", "composition", "concentration", "solvent"))
+            and str(record.get("type") or "") == str(row["specification"] or "")
         )
 
     def lookup(
@@ -92,6 +107,10 @@ class ReagentMemory:
             return None
 
         def eligible(row):
+            if str(row["source"]).startswith("workbuddy:") and str(row["reason"]).startswith(WORKBUDDY_CATEGORY_ONLY):
+                if row["final_category"] == UNKNOWN_CATEGORY:
+                    return self.can_reuse_unknown(row, raw_name, cas, record)
+                return self.matches_workbuddy_category(row, raw_name, cas, record)
             if self.is_unsafe_reusable_evidence(row):
                 return False
             return (not str(row["reason"] or "").startswith(UNKNOWN_NAME_ONLY)
@@ -127,7 +146,7 @@ class ReagentMemory:
                         if self._lookup_candidates_have_category_conflict(raw_candidates, raw_values):
                             ids = [int(candidate["id"]) for candidate in raw_candidates]
                             conn.executemany(
-                                "UPDATE reagent_memory SET conflict = 1, reusable = 0, updated_at = ? WHERE id = ?",
+                                "UPDATE reagent_memory SET conflict = 1, reusable = 0, need_manual_review = 1, updated_at = ? WHERE id = ?",
                                 [(self._now(), record_id) for record_id in ids],
                             )
                             return None
@@ -147,7 +166,7 @@ class ReagentMemory:
                 if self._lookup_candidates_have_category_conflict(candidates, values):
                     ids = [int(candidate["id"]) for candidate in candidates]
                     conn.executemany(
-                        "UPDATE reagent_memory SET conflict = 1, reusable = 0, updated_at = ? WHERE id = ?",
+                        "UPDATE reagent_memory SET conflict = 1, reusable = 0, need_manual_review = 1, updated_at = ? WHERE id = ?",
                         [(self._now(), record_id) for record_id in ids],
                     )
                     return None
@@ -165,9 +184,9 @@ class ReagentMemory:
     def record_workbuddy_result(
         self, batch_id: str, item_key: str, identity: dict[str, Any],
         result: dict[str, Any], *, synced: bool = False, verified_spelling: dict | None = None,
-        reusable: bool = True,
+        category_only: bool = False, conflict: bool = False,
     ) -> None:
-        """Retain the batch result and reuse it only after confirmed ERP sync."""
+        """Save the decision independently of ERP sync and hold disagreements for review."""
         source = f"workbuddy:{batch_id}:{item_key}"
         now = self._now()
         name = str(identity.get("试剂名称") or "").strip()
@@ -176,10 +195,12 @@ class ReagentMemory:
         category_consensus = bool(assessment and assessment.get("status") == "category_consensus")
         name_rule_only = bool(assessment and assessment.get("verification_basis") == "name_rule")
         mixture_components = bool(assessment and assessment.get("source_ref") == "mixture_components")
-        if category_consensus or name_rule_only or mixture_components:
-            cas = ""  # Never choose one of the candidate or component identities for memory.
         category = str(result.get("物化特性类别") or "").strip()
-        unresolved = not to_erp_property(category, self.settings)
+        mapped_category = to_erp_property(category, self.settings)
+        unresolved = not mapped_category
+        category_only = bool(category_only or category_consensus or mapped_category == UNKNOWN_CATEGORY)
+        if category_only or name_rule_only or mixture_components:
+            cas = ""
         reason = (
             f"{result.get('判断依据') or ''}\n"
             f"WorkBuddy 独立判定；ERP同步={'成功' if synced else '待同步'}；未经人工核实。"
@@ -188,37 +209,48 @@ class ReagentMemory:
             reason += "\n候选类别一致；身份未唯一确认；不保存候选CAS，不允许自动身份复用。"
         if name_rule_only:
             reason += "\n按ERP原名及本地名称类别规则分类；不声称唯一分子身份，不保存CAS。"
+        if category_only:
+            reason = WORKBUDDY_CATEGORY_ONLY + "\n" + reason
         with closing(self._connect()) as conn:
             with conn:
+                conn.execute("BEGIN IMMEDIATE")
                 existing = conn.execute("SELECT * FROM reagent_memory WHERE source = ? LIMIT 1", (source,)).fetchone()
                 if existing:
-                    if not synced and "ERP同步=成功" in str(existing["reason"] or ""):
+                    preserve_decision = existing["manual_verified"] or (
+                        not synced and "ERP同步=成功" in str(existing["reason"] or "")
+                    )
+                    if preserve_decision:
+                        if conflict:
+                            conn.execute(
+                                "UPDATE reagent_memory SET conflict=1, reusable=0, need_manual_review=1, updated_at=? WHERE id=?",
+                                (now, existing["id"]),
+                            )
                         return
+                    conflict = conflict or bool(existing["conflict"])
                     conn.execute(
-                        "UPDATE reagent_memory SET updated_at=?, reason=?, need_manual_review=? WHERE id=?",
-                        (now, reason, int(unresolved), existing["id"]),
+                        """UPDATE reagent_memory SET updated_at=?, reason=?, final_category=?, cas=?, cas_key=?,
+                           need_manual_review=?, conflict=?, reusable=0 WHERE id=?""",
+                        (now, reason, category, cas, self._norm_cas(cas), int(unresolved or conflict), int(conflict), existing["id"]),
                     )
                     record_id = int(existing["id"])
                 else:
                     cursor = conn.execute(
                         """INSERT INTO reagent_memory
                         (created_at, updated_at, raw_name, raw_name_key, cas, cas_key,
-                         final_category, reason, source, need_manual_review, manual_verified, reusable, confidence)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0)""",
-                        (now, now, name, self._norm(name), cas, self._norm_cas(cas), category, reason, source, int(unresolved)),
+                         final_category, reason, source, need_manual_review, conflict, specification)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (now, now, name, self._norm(name), cas, self._norm_cas(cas), category, reason, source,
+                         int(unresolved or conflict), int(conflict), str(identity.get("type") or "")),
                     )
                     record_id = int(cursor.lastrowid)
-                if not reusable or category_consensus or to_erp_property(category, self.settings) == UNKNOWN_CATEGORY:
-                    conn.execute("UPDATE reagent_memory SET cas='', cas_key='', reusable=0 WHERE id=?", (record_id,))
-                    return
-                if not synced or unresolved or (existing and existing["conflict"]):
+                if unresolved:
                     return
                 row = conn.execute("SELECT * FROM reagent_memory WHERE id=?", (record_id,)).fetchone()
                 conflicting_ids = self._identity_conflict_ids(conn, row)
-                if conflicting_ids:
+                if conflict or conflicting_ids:
                     ids = [record_id, *conflicting_ids]
                     conn.executemany(
-                        "UPDATE reagent_memory SET conflict=1, reusable=0, updated_at=? WHERE id=?",
+                        "UPDATE reagent_memory SET conflict=1, reusable=0, need_manual_review=1, updated_at=? WHERE id=?",
                         [(now, candidate_id) for candidate_id in ids],
                     )
                     return
@@ -226,7 +258,7 @@ class ReagentMemory:
                     "UPDATE reagent_memory SET reusable=1, need_manual_review=0, updated_at=? WHERE id=?",
                     (now, record_id),
                 )
-                if verified_spelling:
+                if synced and verified_spelling and not category_only:
                     fixed = verified_spelling["name"]
                     verified_cas = verified_spelling["cas"]
                     # Same transaction as successful sync. Never overwrite an existing identity.
@@ -264,7 +296,9 @@ class ReagentMemory:
                 if previous and previous["final_category"] != row["final_category"]:
                     blocked.add(name)
                 if (not previous and str(row["source"]).startswith("workbuddy:")
-                        and "ERP同步=成功" in str(row["reason"]) and not self.is_unsafe_reusable_evidence(row)):
+                        and "ERP同步=成功" in str(row["reason"])
+                        and not str(row["reason"]).startswith(WORKBUDDY_CATEGORY_ONLY)
+                        and not self.is_unsafe_reusable_evidence(row)):
                     candidates[name] = dict(row)
         return {name: row for name, row in candidates.items() if name not in blocked}
 
@@ -659,6 +693,12 @@ class ReagentMemory:
             else:
                 cleaned["reason"] = previous_reason
 
+        if str(current.get("source") or "").startswith("workbuddy:"):
+            category = cleaned.get("final_category", current["final_category"])
+            conflict = self._truthy(updates.get("conflict", current["conflict"]))
+            if conflict or to_erp_property(category, self.settings):
+                cleaned.update(conflict=int(conflict), reusable=int(not conflict), need_manual_review=int(conflict))
+
         cleaned["updated_at"] = self._now()
         assignments = ", ".join(f"{column} = ?" for column in cleaned)
         params = [*cleaned.values(), int(record_id)]
@@ -784,6 +824,7 @@ class ReagentMemory:
                             END,
                             updated_at = ?
                         WHERE conflict = 1
+                          AND need_manual_review = 0
                           AND (
                               cas_key = ?
                               OR standard_name_key = ?
@@ -1077,6 +1118,8 @@ class ReagentMemory:
     def is_unsafe_reusable_evidence(row: dict[str, Any] | sqlite3.Row) -> bool:
         reason = str(row.get("reason") or "").strip() if hasattr(row, "get") else str(row["reason"] or "").strip()
         source = str(row.get("source") or "").strip() if hasattr(row, "get") else str(row["source"] or "").strip()
+        if source.startswith("workbuddy:") and reason.startswith(WORKBUDDY_CATEGORY_ONLY):
+            return False  # The lookup enforces exact-name category matching for these rows.
         assessment = parse_identity_assessment(reason)
         if (assessment and assessment.get("status") == "category_consensus") or "候选类别一致；身份未唯一确认" in reason:
             return True

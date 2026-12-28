@@ -32,7 +32,8 @@ def latest(path: Path, item: dict) -> dict:
 
 def candidate(item: dict, generate_library: bool = False) -> bool:
     return item.get("status") != "saved" or bool(item.get("error_code")) or (generate_library and
-        (item.get("library") or {}).get("status") not in {"created_verified", "existing_unchanged"})
+        not item.get("manual_save_only") and not item.get("model_adopted_unverified") and
+        (item.get("library") or {}).get("status") not in {"created_verified", "existing_unchanged", "skipped_list_approved"})
 
 
 def observe(client: Any, items: list[dict]) -> dict[str, dict]:

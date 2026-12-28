@@ -59,11 +59,17 @@
 
     <section class="cockpit-insights-grid" aria-label="审批吞吐与物化特性洞察">
       <section class="panel cockpit-chart-panel">
-        <div class="panel-title">
+        <div class="panel-title cockpit-trend-header">
           <div>
             <h2 id="cockpitTrendTitle">近15日审批吞吐趋势</h2>
+            <span class="cockpit-chart-hint" id="cockpitTrendMeta">按日聚合 · 记忆库与复核实时聚合</span>
           </div>
-          <span class="cockpit-chart-hint" id="cockpitTrendMeta">记忆库与复核实时聚合</span>
+          <div class="trend-range-tabs" id="cockpitTrendRangeTabs" role="group" aria-label="审批吞吐趋势时间范围">
+            <button type="button" class="trend-range-btn active" data-trend-range="15d" aria-pressed="true">近15日</button>
+            <button type="button" class="trend-range-btn" data-trend-range="30d" aria-pressed="false">近30日</button>
+            <button type="button" class="trend-range-btn" data-trend-range="3m" aria-pressed="false">近3个月</button>
+            <button type="button" class="trend-range-btn" data-trend-range="6m" aria-pressed="false">近半年</button>
+          </div>
         </div>
         <div class="cockpit-trend-wrap" id="cockpitTrendWrap">
           <svg class="cockpit-trend-svg" id="cockpitTrendSvg" viewBox="0 0 640 240" role="img" aria-labelledby="cockpitTrendTitle"></svg>

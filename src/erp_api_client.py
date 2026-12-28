@@ -206,11 +206,18 @@ class ErpApiClient:
         if self._odoo_property_identity(record)[1] != category:
             raise ErpApiUnsupported("ERP library generation blocked: saved category differs.")
         parent = record.get("reagent_list_id")
+        parent_id = parent[0] if isinstance(parent, (list, tuple)) and parent else None
+        if not parent_id:
+            raise ErpApiUnsupported("ERP library generation blocked: parent identity/state changed.")
         parents = self._rpc_search_read(self._rpc_model("list_model", "reagent.list"),
-                                       [["id", "=", parent[0] if isinstance(parent, (list, tuple)) and parent else 0]],
+                                       [["id", "=", parent_id]],
                                        ["name", "state"], limit=2)
-        if (len(parents) != 1 or parents[0].get("state") != "wait"
+        if (len(parents) != 1 or parents[0].get("id") != parent_id
                 or str(parents[0].get("name") or "") != str(identity.get("试剂清单号") or "")):
+            raise ErpApiUnsupported("ERP library generation blocked: parent identity/state changed.")
+        if parents[0].get("state") == "yes":
+            return {"status": "skipped_list_approved", "detail": "ERP 清单已通过，未补写试剂库。"}
+        if parents[0].get("state") != "wait":
             raise ErpApiUnsupported("ERP library generation blocked: parent identity/state changed.")
         name, cas = record.get("name"), record.get("cas_code") or False
         domain = [["name", "=", name], ["cas_code", "=", cas]]

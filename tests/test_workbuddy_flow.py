@@ -513,8 +513,11 @@ def test_dingtalk_loop_freezes_scope_across_batches(tmp_path, monkeypatch):
     assert scopes == [["SJ001"], ["SJ001"]]
 
 
-@pytest.mark.parametrize("reuse_enabled,expected_followups", [(True, [False, True, True, False]), (False, [False] * 4)])
-def test_workbuddy_four_batches_with_real_bridge_and_fake_erp(tmp_path, monkeypatch, reuse_enabled, expected_followups):
+@pytest.mark.parametrize("reuse_enabled,expected_followups,skip_library", [
+    (True, [False, True, True, False], False),
+    (False, [False] * 4, True),
+])
+def test_workbuddy_four_batches_with_real_bridge_and_fake_erp(tmp_path, monkeypatch, reuse_enabled, expected_followups, skip_library):
     import shutil
     from openpyxl import load_workbook
 
@@ -543,6 +546,8 @@ def test_workbuddy_four_batches_with_real_bridge_and_fake_erp(tmp_path, monkeypa
 
     def generate(record_id, identity, category):
         generated.append(record_id)
+        if skip_library and record_id == "0":
+            return {"status": "skipped_list_approved", "detail": "模拟已通过，未补写试剂库"}
         return {"status": "created_verified", "detail": "模拟入库成功"}
 
     def send(self, prompt, *, batch_id, before_submit, reuse):
@@ -575,7 +580,12 @@ def test_workbuddy_four_batches_with_real_bridge_and_fake_erp(tmp_path, monkeypa
     match.assert_called_once_with("SJ001")
     assert saves == generated == [str(i) for i in range(61)]
     assert sorted(len(state["items"]) for state in bridge.batches()) == [1, 20, 20, 20]
-    assert all(state["status"] == "completed" and state["cleaned"] for state in bridge.batches())
+    assert all(state["status"] == "completed" for state in bridge.batches())
+    retained = [state for state in bridge.batches() if not state.get("cleaned")]
+    assert len(retained) == int(skip_library)
+    if retained:
+        assert retained[0]["items"][0]["library"]["status"] == "skipped_list_approved"
+        assert (bridge.batch_path(retained[0]) / "result.xlsx").is_file()
 
 
 def test_dingtalk_v1_all_scope_is_fixed_and_restored(tmp_path, monkeypatch):

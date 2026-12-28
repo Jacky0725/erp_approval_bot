@@ -44,7 +44,7 @@ SUPERSEDED_FAILURE = "superseded_failed"
 ISOLATED_RESPONSE_FAILURE = "protocol_isolated"
 DISCARDED_FOR_REJUDGMENT = "operator_discarded_for_rejudgment"
 # An explicit overwrite prompt is terminal: the existing library record is kept.
-LIBRARY_DONE = {"created_verified", "existing_unchanged", "needs_confirmation"}
+LIBRARY_DONE = {"created_verified", "existing_unchanged", "needs_confirmation", "skipped_list_approved"}
 JSON_INPUT_NAME = "input.json"
 MAX_JUDGMENTS_BYTES = 1024 * 1024
 
@@ -1253,12 +1253,16 @@ class WorkBuddyBridge:
             if item["key"] in changed_categories:
                 reason = changed_categories[item["key"]]
                 if not dry_run:
+                    memory.record_workbuddy_result(state["batch_id"], item["key"], item["input"], item["result"],
+                                                   category_only=True, conflict=True)
                     self._record(state, item, "review", "复判一致性", "REJUDGMENT_CATEGORY_CONFLICT", reason)
                 else:
                     print(f"[workbuddy preview] {reason}", flush=True)
                 continue
             if reagent_group_key(item["input"]) in duplicate_conflicts:
                 if not dry_run:
+                    memory.record_workbuddy_result(state["batch_id"], item["key"], item["input"], item["result"],
+                                                   category_only=True, conflict=True)
                     self._record(state, item, "review", "一致性校验", "DUPLICATE_CATEGORY_CONFLICT",
                                  "同单相同试剂判定冲突，已暂停写入；请统一复核，不自动选择类别。")
                 else:
@@ -1305,7 +1309,7 @@ class WorkBuddyBridge:
                     "batch_id": state["batch_id"], "record_id": item["key"], "category": category,
                     "rule_category": model_decision["rule_category"], "identity_issue": name_issue}, ensure_ascii=False))
             # Store model provenance separately from manually verified memory.
-            memory.record_workbuddy_result(state["batch_id"], item["key"], item["input"], result)
+            memory.record_workbuddy_result(state["batch_id"], item["key"], item["input"], result, category_only=model_only)
             if category in REVIEW_CATEGORIES:
                 self._record(state, item, "review", "判定", "MODEL_UNRESOLVED", result["判断依据"])
                 continue
@@ -1328,6 +1332,8 @@ class WorkBuddyBridge:
                 if any(text(r.get("物化特性")) not in EMPTY_PROPERTIES and text(r.get("物化特性")) != target
                        and text(r.get("_erp_record_id") or r.get("id")) != identity["_erp_record_id"]
                        and reagent_group_key(r) == group for r in records):
+                    memory.record_workbuddy_result(state["batch_id"], item["key"], identity, result,
+                                                   category_only=model_only, conflict=True)
                     self._record(state, item, "review", "一致性校验", "DUPLICATE_CATEGORY_CONFLICT",
                                  "同单重复试剂的 ERP 现有分类与本次建议不同，未写入；请统一复核。")
                     continue
@@ -1338,12 +1344,14 @@ class WorkBuddyBridge:
                 if current == target:
                     if item.get("write_started"):
                         memory.record_workbuddy_result(state["batch_id"], item["key"], identity, result, synced=True,
-                                                       verified_spelling=item.get("verified_spelling"), reusable=not model_only)
+                                                       verified_spelling=item.get("verified_spelling"), category_only=model_only)
                         self._record(state, item, "saved", "回读", "", "上次写入结果已在 ERP 中确认。")
                     else:
                         self._record(state, item, "blocked", "写前核对", "ALREADY_CLASSIFIED", "ERP 已有类别，未覆盖；不能确认由本批写入。")
                     continue
                 if current not in EMPTY_PROPERTIES:
+                    memory.record_workbuddy_result(state["batch_id"], item["key"], identity, result,
+                                                   category_only=model_only, conflict=True)
                     self._record(state, item, "blocked", "写前核对", "PROPERTY_CHANGED", f"ERP 物化特性已为“{current}”，未覆盖。")
                     continue
                 if item["attempts"] >= max(1, int(self.config.get("max_write_attempts", 2))):
@@ -1355,7 +1363,7 @@ class WorkBuddyBridge:
                 outcome = client.save_physicochemical_property_by_id(identity["_erp_record_id"], target, {**identity, "最终建议类别": target}, matches[0])
                 if outcome.saved and outcome.verified:
                     memory.record_workbuddy_result(state["batch_id"], item["key"], identity, result, synced=True,
-                                                   verified_spelling=item.get("verified_spelling"), reusable=not model_only)
+                                                   verified_spelling=item.get("verified_spelling"), category_only=model_only)
                     self._record(state, item, "saved", "回读", "", outcome.detail)
                 else:
                     code = "ERP_CATEGORY_UNAVAILABLE" if "category is not available" in outcome.detail else "ERP_WRITE"
@@ -1481,6 +1489,8 @@ class WorkBuddyBridge:
 
     def cleanup(self, state: dict[str, Any]) -> None:
         if state["status"] != "completed" or not all(i["status"] == "saved" for i in state["items"]):
+            return
+        if any((i.get("library") or {}).get("status") == "skipped_list_approved" for i in state["items"]):
             return
         try:
             (self.batch_path(state) / "result.xlsx").unlink(missing_ok=True)

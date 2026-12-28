@@ -90,18 +90,148 @@
     `;
   }
 
-  let lastTrendData = [];
+  const TREND_RANGE_KEY = "reagent_ui_trend_range";
+  const VALID_RANGES = new Set(["15d", "30d", "3m", "6m"]);
+  let activeTrendRange = "15d";
+  try {
+    const savedRange = localStorage.getItem(TREND_RANGE_KEY);
+    if (savedRange && VALID_RANGES.has(savedRange)) activeTrendRange = savedRange;
+  } catch (_) {}
+
+  let rawTrendDaily = [];
+  let lastTrendSeries = null;
   let trendResizeObserver = null;
 
-  function renderTrendChart(svg, trend) {
+  function niceMaxY(rawMax) {
+    const target = Math.max(4, Number(rawMax || 0));
+    const rawStep = target / 4;
+    const mag = Math.pow(10, Math.floor(Math.log10(rawStep)));
+    const norm = rawStep / mag;
+    let niceNorm = 10;
+    if (norm <= 1) niceNorm = 1;
+    else if (norm <= 2) niceNorm = 2;
+    else if (norm <= 2.5) niceNorm = 2.5;
+    else if (norm <= 5) niceNorm = 5;
+    return Math.max(4, Math.ceil(niceNorm * mag * 4));
+  }
+
+  function estimateVisualUnits(text) {
+    let units = 0;
+    for (const ch of String(text || "")) {
+      units += ch.charCodeAt(0) > 127 ? 1.85 : 1.0;
+    }
+    return units;
+  }
+
+  function buildTrendSeries(dailyList, rangeKey) {
+    const list = Array.isArray(dailyList) ? dailyList : [];
+    const safeRange = VALID_RANGES.has(rangeKey) ? rangeKey : "15d";
+
+    if (safeRange === "15d" || safeRange === "30d") {
+      const sliceCount = safeRange === "30d" ? 30 : 15;
+      const sliced = list.slice(-sliceCount);
+      const points = sliced.map((item) => {
+        const approved = Number(item.approved || 0);
+        const review = Number(item.review || 0);
+        const label = String(item.date || "");
+        return {
+          label,
+          tooltipTitle: `${label} 审批统计`,
+          approved,
+          review,
+        };
+      });
+      const totalCount = points.reduce((s, p) => s + p.approved + p.review, 0);
+      return {
+        title: safeRange === "30d" ? "近30日审批吞吐趋势" : "近15日审批吞吐趋势",
+        modeLabel: "按日聚合",
+        points,
+        totalCount,
+        dotRadius: safeRange === "30d" ? 2.8 : 3.8,
+      };
+    }
+
+    if (safeRange === "3m") {
+      // Last 91 days grouped into 13 complete 7-day buckets aligned to today
+      const sliced = list.slice(-91);
+      const points = [];
+      for (let end = sliced.length; end > 0; end -= 7) {
+        const start = Math.max(0, end - 7);
+        const bucket = sliced.slice(start, end);
+        const first = bucket[0];
+        const last = bucket[bucket.length - 1];
+        const approved = bucket.reduce((s, d) => s + Number(d.approved || 0), 0);
+        const review = bucket.reduce((s, d) => s + Number(d.review || 0), 0);
+        points.unshift({
+          label: String(first?.date || ""),
+          tooltipTitle: `${first?.date || ""} ~ ${last?.date || ""} 周统计`,
+          approved,
+          review,
+        });
+      }
+      const totalCount = points.reduce((s, p) => s + p.approved + p.review, 0);
+      return {
+        title: "近3个月审批吞吐趋势",
+        modeLabel: "按周聚合（13周）",
+        points,
+        totalCount,
+        dotRadius: 3.6,
+      };
+    }
+
+    // "6m": group by full calendar month YYYY-MM
+    const monthBuckets = new Map();
+    for (const item of list) {
+      const iso = String(item.iso || "");
+      const ym = iso.length >= 7 ? iso.slice(0, 7) : String(item.date || "").slice(0, 2);
+      if (!ym) continue;
+      if (!monthBuckets.has(ym)) {
+        monthBuckets.set(ym, { ym, approved: 0, review: 0 });
+      }
+      const entry = monthBuckets.get(ym);
+      entry.approved += Number(item.approved || 0);
+      entry.review += Number(item.review || 0);
+    }
+    const ordered = Array.from(monthBuckets.values()).slice(-6);
+    const years = new Set(ordered.map((m) => m.ym.slice(0, 4)));
+    const crossYear = years.size > 1;
+    const points = ordered.map((m) => {
+      const mm = m.ym.length >= 7 ? `${Number(m.ym.slice(5, 7))}月` : m.ym;
+      const label = crossYear && m.ym.length >= 7 ? `${m.ym.slice(2, 4)}/${m.ym.slice(5, 7)}` : mm;
+      return {
+        label,
+        tooltipTitle: `${m.ym} 月度统计`,
+        approved: m.approved,
+        review: m.review,
+      };
+    });
+    const totalCount = points.reduce((s, p) => s + p.approved + p.review, 0);
+    return {
+      title: "近半年审批吞吐趋势",
+      modeLabel: "按自然月聚合",
+      points,
+      totalCount,
+      dotRadius: 4.2,
+    };
+  }
+
+  function renderTrendChart(svg, seriesOrPoints) {
     if (!svg) return;
-    const list = Array.isArray(trend) && trend.length ? trend : [];
-    lastTrendData = list;
+    const series = Array.isArray(seriesOrPoints)
+      ? buildTrendSeries(seriesOrPoints, activeTrendRange)
+      : (seriesOrPoints || { points: [], dotRadius: 3.8 });
+    const list = Array.isArray(series.points) ? series.points : [];
+    lastTrendSeries = series;
+
     const wrapRect = svg.parentElement?.getBoundingClientRect();
     const W = Math.max(320, Math.round(wrapRect?.width || 640));
     const H = Math.max(216, Math.round(wrapRect?.height || 240));
     svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
-    const padL = 50;
+
+    const totals = list.map((d) => Number(d.approved || 0) + Number(d.review || 0));
+    const maxY = niceMaxY(Math.max(4, ...totals));
+    const maxLabelLen = formatNumber(maxY).length;
+    const padL = maxLabelLen >= 6 ? 60 : (maxLabelLen >= 5 ? 54 : 48);
     const padR = 24;
     const padT = 22;
     const padB = 30;
@@ -109,8 +239,6 @@
     const plotH = Math.max(100, H - padT - padB);
     const baseY = padT + plotH;
 
-    const totals = list.map((d) => Number(d.approved || 0) + Number(d.review || 0));
-    const maxY = Math.max(4, ...totals);
     const gridSteps = 4;
     const gridLines = [];
     for (let i = 0; i <= gridSteps; i++) {
@@ -125,7 +253,25 @@
 
     const n = Math.max(1, list.length);
     const stepX = n > 1 ? plotW / (n - 1) : 0;
-    const labelStride = Math.ceil(38 / Math.max(stepX, 1));
+    const dotRadius = Number(series.dotRadius || 3.8);
+    const xs = list.map((_, idx) => (n > 1 ? padL + idx * stepX : padL + plotW / 2));
+
+    // Pixel-level X-axis anti-collision: always show last point, skip earlier labels closer than 54px
+    const showLabel = new Array(list.length).fill(false);
+    if (list.length > 0) {
+      const lastIdx = list.length - 1;
+      const minGap = 54;
+      showLabel[lastIdx] = true;
+      let lastShownX = -Infinity;
+      const lastX = xs[lastIdx];
+      for (let i = 0; i < lastIdx; i++) {
+        if (xs[i] - lastShownX >= minGap && lastX - xs[i] >= minGap) {
+          showLabel[i] = true;
+          lastShownX = xs[i];
+        }
+      }
+    }
+
     const pts = [];
     const bars = [];
     const labels = [];
@@ -134,7 +280,7 @@
     const hitW = n > 1 ? stepX : plotW;
 
     list.forEach((item, idx) => {
-      const x = n > 1 ? padL + idx * stepX : padL + plotW / 2;
+      const x = xs[idx];
       const approved = Number(item.approved || 0);
       const review = Number(item.review || 0);
       const total = approved + review;
@@ -149,18 +295,18 @@
         );
       }
       dots.push(
-        `<circle class="trend-dot" data-idx="${idx}" cx="${x.toFixed(1)}" cy="${yTotal.toFixed(1)}" r="3.8" fill="var(--teal)" stroke="var(--surface-solid)" stroke-width="1.6"/>`
+        `<circle class="trend-dot" data-idx="${idx}" cx="${x.toFixed(1)}" cy="${yTotal.toFixed(1)}" r="${dotRadius}" fill="var(--teal)" stroke="var(--surface-solid)" stroke-width="1.5"/>`
       );
       const isLast = idx === list.length - 1;
-      if (isLast || (idx % labelStride === 0 && n - 1 - idx >= labelStride)) {
+      if (showLabel[idx]) {
         labels.push(
-          `<text x="${x.toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="${isLast ? "var(--teal)" : "var(--muted)"}" font-size="11" font-weight="${isLast ? "600" : "400"}">${escapeHtml(item.date || "")}</text>`
+          `<text class="trend-x-label" x="${x.toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="${isLast ? "var(--teal)" : "var(--muted)"}" font-size="11" font-weight="${isLast ? "600" : "400"}">${escapeHtml(item.label || item.date || "")}</text>`
         );
       }
       const hx = Math.max(padL, x - hitW / 2);
       const hw = Math.min(W - padR - hx, hitW);
       hitAreas.push(
-        `<rect class="trend-hit" data-idx="${idx}" x="${hx.toFixed(1)}" y="${padT}" width="${Math.max(16, hw).toFixed(1)}" height="${plotH}" fill="transparent" stroke="none"/>`
+        `<rect class="trend-hit" data-idx="${idx}" x="${hx.toFixed(1)}" y="${padT}" width="${Math.max(12, hw).toFixed(1)}" height="${plotH}" fill="transparent" stroke="none"/>`
       );
     });
 
@@ -193,7 +339,7 @@
       ${dots.join("")}
       ${labels.join("")}
       <g class="trend-hover-tip" hidden>
-        <rect width="164" height="44" rx="9" fill="var(--surface-elevated)" stroke="var(--teal-line)" stroke-width="1"/>
+        <rect class="trend-tip-box" width="176" height="44" rx="9" fill="var(--surface-elevated)" stroke="var(--teal-line)" stroke-width="1"/>
         <text class="trend-tip-date" x="11" y="17" fill="var(--muted)" font-size="10.5"></text>
         <text class="trend-tip-val" x="11" y="34" fill="var(--ink)" font-size="12" font-weight="600"></text>
       </g>
@@ -201,6 +347,7 @@
     `;
 
     const tipGroup = svg.querySelector(".trend-hover-tip");
+    const tipBox = svg.querySelector(".trend-tip-box");
     const tipDate = svg.querySelector(".trend-tip-date");
     const tipVal = svg.querySelector(".trend-tip-val");
     const crosshair = svg.querySelector(".trend-crosshair");
@@ -212,15 +359,19 @@
       if (!item || !pt || !tipGroup || !crosshair) return;
       const [px, py] = pt;
       const total = Number(item.approved || 0) + Number(item.review || 0);
-      const boxW = 164;
+      const titleStr = item.tooltipTitle || `${item.label || item.date || ""} 审批统计`;
+      const valStr = `${formatNumber(total)} 条 · 复核 ${formatNumber(item.review || 0)}`;
+      const maxUnits = Math.max(estimateVisualUnits(titleStr), estimateVisualUnits(valStr));
+      const boxW = Math.max(170, Math.min(256, Math.round(maxUnits * 7.6 + 28)));
       const boxH = 44;
-      // Place tooltip cleanly beside high peaks so it never covers the curve or active dot
+      tipBox?.setAttribute("width", String(boxW));
+
       let bx = px + 14;
-      if (bx + boxW > W - padR) bx = px - boxW - 14;
+      if (bx + boxW > W - padR) bx = Math.max(padL, px - boxW - 14);
       const by = Math.max(padT, Math.min(baseY - boxH - 4, py - boxH / 2));
 
-      tipDate.textContent = `${item.date || ""} 审批统计`;
-      tipVal.textContent = `${formatNumber(total)} 条 · 复核 ${formatNumber(item.review || 0)}`;
+      tipDate.textContent = titleStr;
+      tipVal.textContent = valStr;
       tipGroup.setAttribute("transform", `translate(${bx.toFixed(1)}, ${by.toFixed(1)})`);
       tipGroup.removeAttribute("hidden");
 
@@ -228,13 +379,13 @@
       crosshair.setAttribute("x2", px.toFixed(1));
       crosshair.removeAttribute("hidden");
 
-      dotEls.forEach((el, i) => el.setAttribute("r", i === idx ? "5.6" : "3.8"));
+      dotEls.forEach((el, i) => el.setAttribute("r", i === idx ? String((dotRadius + 1.8).toFixed(1)) : String(dotRadius)));
     }
 
     function hideHover() {
       tipGroup?.setAttribute("hidden", "");
       crosshair?.setAttribute("hidden", "");
-      dotEls.forEach((el) => el.setAttribute("r", "3.8"));
+      dotEls.forEach((el) => el.setAttribute("r", String(dotRadius)));
     }
 
     svg.querySelectorAll(".trend-hit").forEach((rect) => {
@@ -243,6 +394,45 @@
       rect.addEventListener("focus", () => showHover(idx));
     });
     svg.onmouseleave = hideHover;
+  }
+
+  function applyActiveTrendRange() {
+    const svg = document.getElementById("cockpitTrendSvg");
+    const titleEl = document.getElementById("cockpitTrendTitle");
+    const metaEl = document.getElementById("cockpitTrendMeta");
+    const tabsWrap = document.getElementById("cockpitTrendRangeTabs");
+    if (tabsWrap) {
+      tabsWrap.querySelectorAll(".trend-range-btn").forEach((btn) => {
+        const isActive = btn.dataset.trendRange === activeTrendRange;
+        btn.classList.toggle("active", isActive);
+        btn.setAttribute("aria-pressed", isActive ? "true" : "false");
+      });
+    }
+    const series = buildTrendSeries(rawTrendDaily, activeTrendRange);
+    if (titleEl) titleEl.textContent = series.title;
+    if (metaEl) {
+      metaEl.textContent = rawTrendDaily.length
+        ? `${series.modeLabel} · 合计 ${formatNumber(series.totalCount)} 条`
+        : `${series.modeLabel} · 记忆库与复核实时聚合`;
+    }
+    if (svg) renderTrendChart(svg, series);
+  }
+
+  function initTrendRangeTabs() {
+    const tabsWrap = document.getElementById("cockpitTrendRangeTabs");
+    if (!tabsWrap) return;
+    tabsWrap.addEventListener("click", (event) => {
+      const btn = event.target.closest(".trend-range-btn");
+      if (!btn) return;
+      const next = btn.dataset.trendRange;
+      if (!next || !VALID_RANGES.has(next) || next === activeTrendRange) return;
+      activeTrendRange = next;
+      try {
+        localStorage.setItem(TREND_RANGE_KEY, activeTrendRange);
+      } catch (_) {}
+      applyActiveTrendRange();
+    });
+    applyActiveTrendRange();
   }
 
   function renderDonut(svg, legendEl, categories) {
@@ -410,10 +600,8 @@
         }
 
         renderSparkline(document.getElementById("cockpitSparkline"), data.trend_7d || []);
-        const trend = data.trend_15d || data.trend_7d || [];
-        const trendTitle = document.getElementById("cockpitTrendTitle");
-        if (trendTitle && trend.length) trendTitle.textContent = `近${trend.length}日审批吞吐趋势`;
-        renderTrendChart(document.getElementById("cockpitTrendSvg"), trend);
+        rawTrendDaily = data.trend_180d || data.trend_15d || data.trend_7d || [];
+        applyActiveTrendRange();
         renderDonut(
           document.getElementById("cockpitDonutSvg"),
           document.getElementById("cockpitDonutLegend"),
@@ -686,7 +874,7 @@
       lastH = h;
       if (rafId) window.cancelAnimationFrame(rafId);
       rafId = window.requestAnimationFrame(() => {
-        if (lastTrendData.length) renderTrendChart(svg, lastTrendData);
+        if (lastTrendSeries) renderTrendChart(svg, lastTrendSeries);
       });
     });
     trendResizeObserver.observe(wrap);
@@ -854,6 +1042,7 @@
   document.addEventListener("DOMContentLoaded", () => {
     initCommandPalette();
     if (document.body.dataset.page === "overview") {
+      initTrendRangeTabs();
       initTrendResizeObserver();
       refreshCockpit();
       window.setInterval(() => {

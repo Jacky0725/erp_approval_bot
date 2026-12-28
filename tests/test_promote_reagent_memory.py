@@ -23,7 +23,6 @@ def test_plan_excludes_unresolved_unsynced_and_identity_conflicts():
     plan = plan_promotion(rows, {})
     assert plan["promote_ids"] == {1}
     assert plan["conflict_ids"] == {4, 5}
-    assert plan["held"]["awaiting_erp_sync"] == 1
     assert plan["held"]["unresolved"] == 1
 
 
@@ -37,16 +36,26 @@ def test_apply_backs_up_and_promotes_only_nonconflicting_records(tmp_path):
         "batch", "two", {"试剂名称": "待同步样品", "CAS号": ""},
         {"物化特性类别": "普通类", "判断依据": "未完成"},
     )
+    memory.record_workbuddy_result(
+        "batch", "three", {"试剂名称": "冲突样品", "CAS号": ""},
+        {"物化特性类别": "普通类", "判断依据": "另一判定"},
+    )
     with sqlite3.connect(memory.path) as conn:
-        conn.execute("UPDATE reagent_memory SET reusable=0 WHERE raw_name_key=?", ("安全样品",))
-    preview = run(memory.path, {})
-    assert preview["to_promote"] == 1
+        conn.execute("UPDATE reagent_memory SET reusable=0")
+        conn.execute("""INSERT INTO reagent_memory
+                     (created_at, updated_at, raw_name, raw_name_key, final_category, reusable)
+                     VALUES ('', '', '冲突样品', '冲突样品', '易燃类', 1)""")
+    preview = run(memory.path, {}, workbuddy_results=True)
+    assert preview["to_promote"] == 2
+    assert preview["newly_conflicting"] == 2
     assert preview["applied"] is False
     assert memory.find_any(raw_name="安全样品")["reusable"] == 0
 
-    applied = run(memory.path, {}, apply=True)
+    applied = run(memory.path, {}, apply=True, workbuddy_results=True)
     assert applied["backup"]
     assert memory.find_any(raw_name="安全样品")["reusable"] == 1
-    assert memory.find_any(raw_name="待同步样品")["reusable"] == 0
+    assert memory.lookup(raw_name="待同步样品")["reusable"] == 1
+    assert {row["need_manual_review"] for row in memory.list_records(conflict="1")} == {1}
+    assert memory.lookup(raw_name="冲突样品") is None
     with sqlite3.connect(applied["backup"]) as backup:
-        assert backup.execute("SELECT COUNT(*) FROM reagent_memory WHERE reusable=1").fetchone()[0] == 0
+        assert backup.execute("SELECT COUNT(*) FROM reagent_memory WHERE reusable=1").fetchone()[0] == 1

@@ -81,6 +81,28 @@ def test_library_creation_requires_new_record_with_same_category(monkeypatch):
     assert calls==[('reagent.list.line','add_reagent_cas',[1],{'context':{'uid':7,'tz':'Asia/Shanghai','lang':'zh_CN'}})]
 
 
+@pytest.mark.parametrize("name,state,skipped", [
+    ("SJ001", "yes", True),
+    ("SJ002", "yes", False),
+    ("SJ001", "cancel", False),
+    ("SJ001", None, False),
+])
+def test_library_approved_parent_skips_without_writing(monkeypatch, name, state, skipped):
+    client = client_at(monkeypatch)
+
+    def read(model, domain, fields, *, limit):
+        assert model == "reagent.list" and domain == [["id", "=", 2]]
+        return [{"id": 2, "name": name, "state": state}]
+
+    monkeypatch.setattr(client, "_rpc_search_read", read)
+    monkeypatch.setattr(client, "_rpc_call", lambda *a: pytest.fail("unexpected library write"))
+    if skipped:
+        assert client.generate_reagent_library_by_id("1", IDENTITY, "普通类")["status"] == "skipped_list_approved"
+    else:
+        with pytest.raises(ErpApiUnsupported, match="parent identity/state changed"):
+            client.generate_reagent_library_by_id("1", IDENTITY, "普通类")
+
+
 def test_library_existing_difference_does_not_call_write(monkeypatch):
     client,calls=library_setup(monkeypatch,{'reagent_id':8})
     assert client.generate_reagent_library_by_id('1',IDENTITY,'普通类')['status']=='needs_confirmation'

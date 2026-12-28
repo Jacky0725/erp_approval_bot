@@ -557,7 +557,7 @@ def test_result_mutation_after_import_blocked(bridge):
         bridge.load_results(state)
 
 
-def test_model_memory_does_not_modify_existing_verified_entry(bridge):
+def test_model_memory_flags_conflict_without_overwriting_verified_decision(bridge):
     memory = ReagentMemory(bridge.root_dir)
     memory.add_record(raw_name="样品1", final_category="普通类", source="manual", manual_verified=True)
     old = memory.find_any(raw_name="样品1")
@@ -568,17 +568,19 @@ def test_model_memory_does_not_modify_existing_verified_entry(bridge):
     memory.record_workbuddy_result(state["batch_id"], item["key"], item["input"], item["result"])
     preserved = memory.find_by_id(old["id"])
     assert preserved["source"] == "manual"
-    assert preserved["manual_verified"] == preserved["reusable"] == 1
+    assert preserved["manual_verified"] == preserved["conflict"] == preserved["need_manual_review"] == 1
+    assert preserved["reusable"] == 0
     assert preserved["final_category"] == "普通类"
 
 
-def test_workbuddy_memory_promotes_only_after_sync_and_preserves_conflicts(bridge):
+def test_workbuddy_memory_reuses_decision_before_sync_and_preserves_conflicts(bridge):
     memory = ReagentMemory(bridge.root_dir)
     identity = {"试剂名称": "测试溶剂", "CAS号": ""}
     result = {"物化特性类别": "易燃类", "判断依据": "已核对"}
     memory.record_workbuddy_result("batch-a", "row-1", identity, result)
     pending = memory.find_any(raw_name="测试溶剂")
-    assert pending["reusable"] == 0
+    assert pending["reusable"] == 1 and pending["need_manual_review"] == 0
+    assert not memory.verified_batch_sources(["测试溶剂"])
     memory.record_workbuddy_result("batch-a", "row-1", identity, result, synced=True)
     saved = memory.find_any(raw_name="测试溶剂")
     assert saved["reusable"] == 1
@@ -591,10 +593,13 @@ def test_workbuddy_memory_promotes_only_after_sync_and_preserves_conflicts(bridg
         {"物化特性类别": "普通类", "判断依据": "另一判定"}, synced=True,
     )
     assert memory.lookup(raw_name="测试溶剂") is None
-    assert all(row["conflict"] == 1 and row["reusable"] == 0 for row in memory.list_records(limit=10))
+    assert all(row["conflict"] == 1 and row["reusable"] == 0 and row["need_manual_review"] == 1
+               for row in memory.list_records(limit=10))
     memory.record_workbuddy_result("batch-c", "row-3", identity, result, synced=True)
     assert memory.lookup(raw_name="测试溶剂") is None
     assert all(row["conflict"] == 1 and row["reusable"] == 0 for row in memory.list_records(limit=10))
+    memory.deduplicate_conflicting_records()
+    assert memory.count_records(conflict="1", reusable="0") == 2
 
 
 def test_blocked_mapping_can_be_retried_after_mapping_fix(bridge):
@@ -668,7 +673,7 @@ def test_new_rules_allow_reclassification_without_deleting_old_batch(bridge):
     assert new["items"][0]["key"] == old["items"][0]["key"]
     assert (bridge.batch_path(old) / "state.json").exists()
 
-@pytest.mark.parametrize('library_status',['created_verified','existing_unchanged','needs_confirmation','unverified','failed'])
+@pytest.mark.parametrize('library_status',['created_verified','existing_unchanged','needs_confirmation','skipped_list_approved','unverified','failed'])
 def test_library_state_is_separate_and_never_repeated(bridge,library_status):
     source=records(1)
     state=bridge.prepare(source)
@@ -685,9 +690,9 @@ def test_library_state_is_separate_and_never_repeated(bridge,library_status):
     bridge.process(state,client,memory,dry_run=False,generate_library=True)
     assert state['items'][0]['status']=='saved'
     assert state['items'][0]['library']['status']==library_status
-    complete=library_status in {'created_verified','existing_unchanged','needs_confirmation'}
+    complete=library_status in {'created_verified','existing_unchanged','needs_confirmation','skipped_list_approved'}
     assert (state['status']=='completed')==complete
-    assert (bridge.batch_path(state)/'result.xlsx').exists()!=complete
+    assert (bridge.batch_path(state)/'result.xlsx').exists() == (not complete or library_status == 'skipped_list_approved')
     bridge.process(bridge.batches()[0],client,memory,dry_run=False,generate_library=False)
     assert calls==['1'] and client.writes==['1']
     if complete:
@@ -786,15 +791,16 @@ def test_prior_manual_review_does_not_skip_first_match(bridge):
 
 
 @pytest.mark.parametrize("name", ["", "没写", "未知药品（白瓶红盖）", "名称残片"])
-def test_unknown_sync_does_not_promote_identity_memory(bridge, name):
+def test_unknown_sync_enables_category_reuse_without_cas(bridge, name):
     memory = ReagentMemory(bridge.root_dir)
     identity = {"试剂名称": name, "CAS号": "64-17-5"}
     result = {"物化特性类别": "未知类", "判断依据": "无法确认物质身份"}
     memory.record_workbuddy_result("unknown-batch", "1", identity, result, synced=True)
     memory.record_workbuddy_result("unknown-batch", "1", identity, result, synced=True)
     rows = memory.list_records(limit=10)
-    assert len(rows) == 1 and rows[0]["reusable"] == 0
+    assert len(rows) == 1 and rows[0]["reusable"] == 1 and rows[0]["need_manual_review"] == 0
     assert rows[0]["cas"] == ""
+    assert memory.lookup(cas="64-17-5") is None
 
 
 @pytest.mark.parametrize("name", ["未知药品（白瓶红盖）", "Lot#L2107277"])
@@ -1090,7 +1096,9 @@ def test_missing_name_with_stable_erp_id_can_be_classified_unknown(bridge):
     memory = ReagentMemory(bridge.root_dir)
     bridge.process(state, client, memory, dry_run=False)
     assert state["items"][0]["status"] == "saved"
-    assert all(not row["reusable"] for row in memory.list_records(limit=10))
+    [row] = memory.list_records(limit=10)
+    assert row["reusable"] == 1 and row["need_manual_review"] == 0
+    assert memory.lookup(raw_name="") is None
 
 
 def test_explicit_unknown_names_write_unknown_without_independent_identity(bridge):

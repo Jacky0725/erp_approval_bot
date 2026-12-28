@@ -137,7 +137,7 @@ def test_consensus_cannot_bypass_scope_evidence_rules_or_category_checks(change)
     assert issue(value)
 
 
-def test_consensus_memory_preserves_audit_but_never_becomes_identity_reuse(tmp_path):
+def test_consensus_memory_reuses_category_for_exact_name_without_cas(tmp_path):
     memory = ReagentMemory(tmp_path)
     identity = {"试剂名称": "依来铬蓝黑", "CAS号": "2538-85-4"}
     result = {"物化特性类别": "普通类", "判断依据": basis(consensus())}
@@ -146,10 +146,12 @@ def test_consensus_memory_preserves_audit_but_never_becomes_identity_reuse(tmp_p
     with closing(memory._connect()) as conn:
         conn.row_factory = sqlite3.Row
         row = conn.execute("SELECT * FROM reagent_memory").fetchone()
-    assert row["cas"] == "" and row["cas_key"] == "" and row["reusable"] == 0
+    assert row["cas"] == "" and row["cas_key"] == "" and row["reusable"] == 1
     assert "候选类别一致" in row["reason"] and "2538-85-4" in row["reason"]
-    assert memory.lookup(raw_name="依来铬蓝黑") is None
-    assert memory.is_unsafe_reusable_evidence(dict(row)) is True
+    assert memory.lookup(raw_name="依来铬蓝黑")["final_category"] == "普通类"
+    assert memory.lookup(standard_name="依来铬蓝黑") is None
+    assert memory.lookup(raw_name="依来铬蓝黑", record={"desc": "不同配方"}) is None
+    assert memory.is_unsafe_reusable_evidence(dict(row)) is False
     assert memory.is_unsafe_reusable_evidence({**dict(row), "source": "verified_erp_write"}) is True
 
 
@@ -178,4 +180,7 @@ def test_consensus_goes_through_existing_erp_writer_and_memory_gate(tmp_path, ma
     assert client.writes == (["1"] if matching else [])
     assert state["items"][0]["status"] == ("saved" if matching else "review")
     assert source[0]["CAS号"] == "" and client.records[0]["CAS号"] == ""
-    assert memory.lookup(raw_name="依来铬蓝黑") is None
+    match = memory.lookup(raw_name="依来铬蓝黑")
+    assert bool(match) == matching
+    if match:
+        assert match["final_category"] == "普通类" and match["cas"] == ""

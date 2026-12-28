@@ -73,12 +73,15 @@ def test_frozen_model_category_write_policy(prepared, policy, suggestion, follow
 
     client = SimpleNamespace(fetch_reagent_detail=lambda _: [record],
                              save_physicochemical_property_by_id=save)
-    bridge.process(state, client, ReagentMemory(bridge.root_dir), dry_run=False, generate_library=True)
+    memory = ReagentMemory(bridge.root_dir)
+    bridge.process(state, client, memory, dry_run=False, generate_library=True)
     assert writes == expected
     if expected:
         assert state["items"][0]["status"] == "saved"
         assert state["items"][0]["model_adopted_unverified"]
         assert "library" not in state["items"][0]
+        row = memory.find_any(raw_name=state["items"][0]["input"]["试剂名称"])
+        assert row["reusable"] == 1 and row["need_manual_review"] == 0 and row["cas"] == ""
 
 
 def test_cyclic_thioether_name_recheck_preserves_formulation_boundary(prepared):
@@ -425,9 +428,9 @@ def test_higher_model_hazard_without_rule_facts_is_not_silently_downgraded(prepa
     assert audit["decision_origin"] == "higher_model_hazard_without_rule_proof"
 
 
-def test_rule_manual_review_cannot_be_cleared_by_model_ordinary(prepared):
+def test_rule_manual_review_cannot_be_cleared_by_model_ordinary(prepared, monkeypatch):
     bridge,state,engine=prepared
-    engine.manual_review_categories.add("异味")
+    monkeypatch.setattr(engine, "manual_review_categories", engine.manual_review_categories | {"异味"})
     final,audit=classify(engine,state["items"][0],model_row(state),trace(),bridge.settings)
     assert final["物化特性类别"] == "需人工复核"
     assert audit["decision_origin"] == "rule_engine_review"
