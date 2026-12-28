@@ -61,6 +61,8 @@ class WorkflowSummaryTest(unittest.TestCase):
             self.assertEqual((days[-1]["iso"], days[-1]["review"]), ("2026-01-07", 1))
             self.assertEqual(sum(day["approved"] + day["review"] for day in days), 2)
             self.assertEqual(metrics["trend_7d"], days[-7:])
+            self.assertEqual(metrics["trend_180d"][0]["iso"], "2025-08-01")
+            self.assertEqual(metrics["trend_180d"][-15:], days)
 
     def test_legacy_write_failure_row_is_exposed_as_write_verification(self) -> None:
         with TemporaryDirectory() as tmp:

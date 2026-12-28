@@ -2848,7 +2848,7 @@ def cockpit_metrics_summary(root_dir: Path = ROOT_DIR) -> dict[str, Any]:
     """Read-only cached operational KPIs for the overview cockpit."""
     today_dt = datetime.now().date()
     month_index = today_dt.year * 12 + (today_dt.month - 1) - 5
-    six_month_start = datetime(month_index // 12, month_index % 12 + 1, 1).date()
+    six_month_start = today_dt.replace(year=month_index // 12, month=month_index % 12 + 1, day=1)
     span_days = (today_dt - six_month_start).days + 1
     days = [six_month_start + timedelta(days=offset) for offset in range(span_days)]
     trend_map: dict[str, dict[str, Any]] = {
