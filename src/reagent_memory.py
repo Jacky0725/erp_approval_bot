@@ -735,7 +735,7 @@ class ReagentMemory:
                 return 0
             backup_path.parent.mkdir(parents=True, exist_ok=True)
             # A separate read connection snapshots committed WAL data while the writer lock holds.
-            with closing(sqlite3.connect(self.path)) as source, closing(sqlite3.connect(backup_path)) as backup:
+            with closing(sqlite3.connect(self.path, timeout=15.0)) as source, closing(sqlite3.connect(backup_path, timeout=15.0)) as backup:
                 source.backup(backup)
             conn.execute("DELETE FROM reagent_memory WHERE reusable = 0")
             return int(count)

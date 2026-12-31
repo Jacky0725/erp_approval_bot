@@ -1080,6 +1080,35 @@ class StructuredRulesTest(unittest.TestCase):
         self.assertEqual(heavy_metal["final_category"], "重金属类")
         self.assertTrue(heavy_metal["matched_rule_ids"])
 
+    def test_grignard_names_and_formulations(self):
+        for name in (
+            "4-氟苄基氯化镁", "4-氟苄氯化镁", "苄基溴化镁", "溴化苄基镁",
+            "异戊基溴化镁", "正己基溴化镁", "庚基溴化镁", "壬基溴化镁",
+            "环戊基溴化镁四氢呋喃溶液", "乙炔基溴化镁", "2-吡啶基溴化镁",
+            "2-萘基溴化镁", "2-噻吩基溴化镁", "3,5-双(三氟甲基)苯基溴化镁",
+            "氘代甲基MgCl", "2N&nbspMeMgCl&nbspin&nbspTHF", "PhMgBr", "BnMgCl",
+            "i-PrMgCl·LiCl", "CH₃MgI", "C6H5MgBr", "4-Fluorobenzylmagnesium chloride",
+            "ethyl magnesium bromide in ether", "2-Thienylmagnesium bromide",
+            "Cyclopentylmagnesiumchloride", "Grignard reagent", "格氏试剂",
+        ):
+            with self.subTest(name=name):
+                result = self.engine.classify({"reagent_name": name})
+                self.assertEqual(result["final_category"], "强反应性")
+                self.assertIn("BUS-REA-ORG-MG-001", result["matched_rule_ids"])
+                self.assertFalse(result["need_manual_review"])
+
+    def test_grignard_rule_requires_a_connected_organic_group(self):
+        for name in ("氯化镁", "溴化镁", "碘化镁", "六水氯化镁", "MgCl2", "MgBr₂",
+                     "Magnesium chloride hexahydrate", "甲基纤维素与氯化镁", "苯基硅烷、溴化镁",
+                     "二异丙基氨基氯化镁", "乙炔基溴化氯", "非格氏试剂", "格氏试剂专用溶剂",
+                     "四氢呋喃(格氏试剂用)", "C3H7Cl2LiMg"):
+            with self.subTest(name=name):
+                result = self.engine.classify({"reagent_name": name})
+                self.assertNotIn("BUS-REA-ORG-MG-001", result.get("matched_rule_ids", []))
+        for evidence in ("氯化镁", "不属于格氏试剂", "用于制备格氏试剂", "not a Grignard reagent"):
+            result = self.engine.classify({"reagent_name": "乙基", "evidence": evidence})
+            self.assertNotIn("BUS-REA-ORG-MG-001", result.get("matched_rule_ids", []))
+
     def test_business_identity_rules_override_broad_halogen_and_name_gaps(self) -> None:
         cases = {
             "乙基溴化镁": ("强反应性", "BUS-REA-ORG-MG-001"),

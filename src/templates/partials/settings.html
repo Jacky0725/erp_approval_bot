@@ -354,8 +354,8 @@
             <section class="settings-section memory-sync-section" id="settingsMaintenance" data-settings-group="integration" data-default-open="true">
               <div class="settings-section-head">
                 <div>
-                  <h3>试剂库同步（坚果云 WebDAV）</h3>
-                  <p>使用坚果云 WebDAV 上传和下载本地试剂记忆库快照；下载前会自动备份本地库。</p>
+                  <h3>试剂库同步（WebDAV）</h3>
+                  <p>记忆库和配置备份共用连接。下载记忆库前自动备份本地库。</p>
                 </div>
               </div>
               <div class="update-panel memory-sync-panel">
@@ -371,21 +371,32 @@
                   <label class="check settings-check-field"><input type="checkbox" name="memory_sync_enabled" value="true"> 启用试剂库同步</label>
                   <label>WebDAV 地址 <input name="memory_sync_base_url" value="{{ runtime.memory_sync_base_url }}" placeholder="https://dav.jianguoyun.com/dav/"></label>
                   <label>远端目录 <input name="memory_sync_remote_dir" value="{{ runtime.memory_sync_remote_dir }}" placeholder="reagent-approval-bot"></label>
-                  <label>用户名 <input name="memory_sync_username" value="{{ runtime.memory_sync_username }}" placeholder="坚果云账号邮箱"></label>
-                  <label>应用密码 <input name="memory_sync_password" type="password" placeholder="{% if runtime.memory_sync_password_configured %}已配置，留空则不修改{% else %}坚果云 WebDAV 应用密码{% endif %}"></label>
+                  <label>用户名 <input name="memory_sync_username" value="{{ runtime.memory_sync_username }}"></label>
+                  <label>密码 <input name="memory_sync_password" type="password" placeholder="{% if runtime.memory_sync_password_configured %}已配置，留空则不修改{% else %}WebDAV 密码{% endif %}"></label>
                   <label>保留版本数 <input name="memory_sync_keep_versions" value="{{ runtime.memory_sync_keep_versions }}"></label>
+                  <div class="update-actions settings-field-wide">
+                    <button type="button" id="readDavCert">读取 NAS 证书</button>
+                    <span id="davCertHint" class="field-note" role="status"></span>
+                  </div>
+                  <label class="settings-field-wide">手动导入（可选，仅 cert.pem，不含私钥）
+                    <input type="file" id="davCertFile" accept=".pem,.crt">
+                  </label>
+                  <label class="check settings-field-wide"><input type="checkbox" name="memory_sync_clear_cert" value="true"> 恢复系统验证（当前：<span id="davCertState">{{ '指定证书' if runtime.memory_sync_cert_set else '系统验证' }}</span>）</label>
                 </div>
                 <div class="switches settings-policy-strip">
                   <label class="check"><input type="checkbox" name="memory_sync_auto_upload_after_memory_change" value="true"> 任务结束后自动上传试剂库</label>
+                  <label class="check"><input type="checkbox" name="memory_sync_auto_config" value="true" {% if runtime.memory_sync_auto_config %}checked{% endif %}> 保存后自动备份常用配置（不含密码和密钥）</label>
                   <label class="check"><input type="checkbox" name="memory_sync_check_remote_on_startup" value="true"> 打开设置时检查云端新版</label>
                 </div>
                 <div class="update-actions">
                   <button type="button" id="testMemorySyncButton">测试连接</button>
+                  <button type="button" id="browseDav">浏览目录</button>
+                  <select id="davFolders" aria-label="WebDAV 目录" hidden></select>
                   <button type="button" id="uploadMemorySyncButton" class="primary">上传本地试剂库</button>
                   <button type="button" id="downloadMemorySyncButton">下载云端试剂库</button>
                   <button type="button" id="forceDownloadMemorySyncButton" class="danger-button" hidden>强制覆盖本地库</button>
                 </div>
-                <p id="memorySyncMessage" class="field-note">建议使用坚果云应用密码；同步文件不进入 Git 仓库。</p>
+                <p id="memorySyncMessage" class="field-note">测试和浏览使用已保存的连接。目录示例：Backup/试剂审批。</p>
               </div>
             </section>
 
@@ -465,17 +476,30 @@
           <section class="settings-section" id="configTransfer" data-settings-group="maintenance">
             <div class="settings-section-head">
               <div>
-                <h3>配置导入与导出</h3>
-                <p>配置文件包含加密后的设置与凭据。迁移时使用导出时设置的口令。</p>
+                <h3>配置迁移与 WebDAV 备份</h3>
+                <p>WebDAV 使用已保存的试剂库同步连接。两种备份分别保存，更新时替换同类型的云端文件。</p>
               </div>
             </div>
             <div class="form-row">
-              <label>配置口令 <input id="configTransferPassphrase" type="password" autocomplete="new-password" minlength="12" maxlength="256"></label>
+              <label>配置口令（本地导出、导入必填） <input id="configTransferPassphrase" placeholder="12–256 个字符" type="password" autocomplete="new-password" minlength="12" maxlength="256"></label>
               <label>待导入文件 <input id="configTransferFile" type="file" accept=".rabconfig"></label>
             </div>
             <div class="settings-actions">
               <button id="exportConfigButton" type="button">导出加密配置</button>
               <button id="previewConfigButton" type="button">预览导入</button>
+            </div>
+            <div class="form-row">
+              <label>WebDAV 配置内容
+                <select id="davConfigMode">
+                  <option value="public">常用设置与账号标识（免口令，不含密码）</option>
+                  <option value="encrypted">可迁移配置与凭据（需上方配置口令）</option>
+                </select>
+              </label>
+            </div>
+            <p class="field-note">免口令文件含账号名称。密码、API 密钥仅随加密备份迁移。WebDAV 连接、程序路径和登录会话不同步。</p>
+            <div class="settings-actions">
+              <button id="davConfigUpload" type="button">备份配置到 WebDAV</button>
+              <button id="davConfigPreview" type="button">预览云端配置</button>
               <button id="applyConfigButton" type="button" class="primary" hidden>确认应用配置</button>
             </div>
             <p id="configTransferMessage" class="field-note" role="status"></p>

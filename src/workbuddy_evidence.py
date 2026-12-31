@@ -272,7 +272,8 @@ def record_unverified_judgments(bridge: Any, state: dict[str, Any], judgments: l
 
 def complete_evidence(bridge: Any, state: dict[str, Any], judgments: list[dict[str, str]],
                       trace: list[dict[str, Any]], query: Callable[[dict[str, Any], str], tuple], *,
-                      enabled: bool = True, targeted: bool = False) -> tuple[list[dict[str, str]], dict[str, Any]]:
+                      enabled: bool = True, targeted: bool = False,
+                      skip_repair_keys: set[str] | None = None) -> tuple[list[dict[str, str]], dict[str, Any]]:
     prior = state.get("evidence_repair") or {}
     if prior.get("result_sha256"):
         return _read(bridge, state, "evidence_completed.json", prior["result_sha256"]), {"evidence_repair_count": 1, "recovered": True}
@@ -327,17 +328,22 @@ def complete_evidence(bridge: Any, state: dict[str, Any], judgments: list[dict[s
                 and assessment.get("source_ref") not in {"input.desc", "local_identity"}
                 and not items[row["记录ID"]].get("identity_evidence") and not traced):
             needed[row["记录ID"]] = _untraced_issue(trace, assessment)
+    from workbuddy_decision import arbitrate, classify, missing_prior_exposure, write_first
+    automatic = targeted and write_first(state)
     if targeted:
-        from workbuddy_decision import classify, missing_prior_exposure
         needed = {}
         if name_rule_engine is not None and not state.get("rule_decisions_sha256"):
             for row in judgments:
                 key = row["记录ID"]
-                _, entry = classify(name_rule_engine, items[key], row, trace, bridge.settings,
-                                    source_records=receipts, require_query_verification=False)
+                resolved, entry = classify(name_rule_engine, items[key], row, trace, bridge.settings,
+                                           source_records=receipts, require_query_verification=False)
                 if (entry["decision_origin"] in {"rule_engine", "llm_fallback"} and missing_prior_exposure(
                         bridge, items[key], "\n".join(f["quote"] for f in entry["accepted_facts"]))):
                     needed[key] = "prior_exposure_unresolved"
+                elif automatic:
+                    arbitrate(name_rule_engine, items[key], resolved, entry, row, bridge.settings)
+                    if (entry.get("model_adoption") or {}).get("pending") and entry["decision_origin"] != "query_unavailable":
+                        needed[key] = entry["decision_origin"]
                 elif entry.get("identity_verified") and (entry["decision_origin"] in {
                         "rule_engine_review", "higher_model_hazard_without_rule_proof"}
                         or entry["decision_origin"] == "rejudgment_missing_proof"
@@ -352,14 +358,20 @@ def complete_evidence(bridge: Any, state: dict[str, Any], judgments: list[dict[s
             if decision.get("final_category") and not decision.get("need_manual_review", True):
                 needed.pop(key, None)
     _store(bridge, state, "evidence_web_initial.json", trace)
+    if skip_repair_keys:
+        for key in skip_repair_keys:
+            needed.pop(key, None)
     if not needed:
         return judgments, {"evidence_repair_count": 0}
+    if not enabled and automatic:
+        return judgments, {"evidence_repair_count": 0, "disabled": True}
     if not enabled:
         return [_failure(row, needed[row["记录ID"]], "自动补全未启用，缺少独立核验依据。")
                 if row["记录ID"] in needed else row for row in judgments], {"evidence_repair_count": 0, "disabled": True}
     if prior:
         detail = "上轮证据补全已开始但没有完成确认；保留检查点，不自动重复发送。"
-        completed = [_failure(row, "repair_interrupted", detail) if row["记录ID"] in needed else row for row in judgments]
+        completed = judgments if automatic else [
+            _failure(row, "repair_interrupted", detail) if row["记录ID"] in needed else row for row in judgments]
         state["evidence_repair"].update(phase="interrupted", result_sha256=_store(bridge, state, "evidence_completed.json", completed))
         bridge.save(state)
         return completed, {"evidence_repair_count": 1, "interrupted": True}
@@ -370,9 +382,13 @@ def complete_evidence(bridge: Any, state: dict[str, Any], judgments: list[dict[s
     bridge.save(state)  # Persist intent before any extra model/network request.
     subset = {**state, "items": [deepcopy(item) for item in state["items"] if item["key"] in needed]}
     from workbuddy_headless import model_record_ids
-    short_ids = {key: short for short, key in model_record_ids(subset).items()}
     previous = {row["记录ID"]: row for row in judgments if row["记录ID"] in needed}
-    groups: dict[str, list[str]] = {}
+    headless_cfg = ((getattr(bridge, "settings", None) or {}).get("workbuddy") or {}).get("headless") or {}
+    try:
+        max_groups_per_chunk = max(1, int(headless_cfg.get("evidence_repair_chunk_size") or 12))
+    except (TypeError, ValueError):
+        max_groups_per_chunk = 12
+    grouped_items: dict[str, list[dict[str, Any]]] = {}
     for item in subset["items"]:
         item["previous_result"] = previous[item["key"]]
         cas = str(item["input"].get("CAS号") or "").strip()
@@ -380,8 +396,9 @@ def complete_evidence(bridge: Any, state: dict[str, Any], judgments: list[dict[s
         valid_cas = bool(re.fullmatch(r"[0-9]{2,7}-[0-9]{2}-[0-9]", cas)) and sum(
             int(digit) * index for index, digit in enumerate(reversed(digits[:-1]), 1)) % 10 == int(digits[-1])
         group = f"CAS:{cas}" if valid_cas else f"NAME:{item['input']['试剂名称']}"
-        groups.setdefault(group, []).append(short_ids[item["key"]])
-    extra = (
+        grouped_items.setdefault(group, []).append(item)
+
+    extra_prefix = (
         "【一次证据补全与重新判定】原结果缺少实际身份/分类依据；不要重复原结论。"
         "核实更高优先级危险性证据。毒性资料须原文给出途径、单位、试验时长及吸入相态，区间不得择取端点。"
         "先复用本批已核验本地身份或下方实际网页工具结果，已有有效证据不再查询。"
@@ -398,27 +415,67 @@ def complete_evidence(bridge: Any, state: dict[str, Any], judgments: list[dict[s
         "引用下方source_records的source_id，URL由程序绑定；rule_facts使用quotes数组逐段原文，不用省略号拼成长引文。"
         "retention_truncated=true表示程序留存截断，并非网站查询失败；所需身份或引文不在保留正文时，"
         "必须用WebSearch/WebFetch重新取得该记录来源回执，不能只重复链接或宣称已核验。"
-        + json.dumps({"lookup_groups": groups, "previous_results": [
-                          {**row, "记录ID": short_ids[key]} for key, row in previous.items()],
-                      "previous_web_trace": [{"tool":e.get("tool"),"reference_urls":e.get("reference_urls",[])} for e in trace] if receipts else trace,
-                      "source_records":receipts}, ensure_ascii=False)
     )
-    print(f"[workbuddy evidence] {len(needed)} 条缺少依据；{len(groups)} 个查询键，一轮补全。", flush=True)
+    group_entries = list(grouped_items.items())
+    chunks = [group_entries[i:i + max_groups_per_chunk] for i in range(0, len(group_entries), max_groups_per_chunk)]
+    if len(chunks) == 1:
+        print(f"[workbuddy evidence] {len(needed)} 条缺少依据；{len(grouped_items)} 个查询键，一轮补全。", flush=True)
+    else:
+        print(f"[workbuddy evidence] {len(needed)} 条缺少依据；{len(grouped_items)} 个查询键，分 {len(chunks)} 片补全（每片 ≤{max_groups_per_chunk} 键）。", flush=True)
     checkpoint("WorkBuddy 证据补全", batch_id=state["batch_id"], evidence_repair_count=len(needed))
     detail = ""
+    chunk_failures: list[str] = []
+    failed_chunk_keys: dict[str, str] = {}
+    all_corrected: list[dict[str, Any]] = []
+    new_trace: list[dict[str, Any]] = []
+    chunk_metas: list[Any] = []
     try:
-        corrected, metadata, new_trace = query(subset, extra)
-        state["evidence_repair"]["raw_result_sha256"] = _store(bridge,state,"evidence_repair_raw.json",{
-            "judgments":corrected,"metadata":metadata})
+        for chunk_index, chunk_entries in enumerate(chunks, start=1):
+            if chunk_index > 1:
+                checkpoint("WorkBuddy 证据补全", batch_id=state["batch_id"], evidence_repair_count=len(needed))
+            chunk_items = [item for _, grp_items in chunk_entries for item in grp_items]
+            chunk_subset = {**state, "items": chunk_items}
+            chunk_short_ids = {key: short for short, key in model_record_ids(chunk_subset).items()}
+            chunk_groups = {grp: [chunk_short_ids[item["key"]] for item in grp_items] for grp, grp_items in chunk_entries}
+            chunk_keys = {item["key"] for item in chunk_items}
+            chunk_extra = extra_prefix + json.dumps({
+                "lookup_groups": chunk_groups,
+                "previous_results": [{**previous[item["key"]], "记录ID": chunk_short_ids[item["key"]]} for item in chunk_items],
+                "previous_web_trace": [{"tool": e.get("tool"), "reference_urls": e.get("reference_urls", [])} for e in trace] if receipts else trace,
+                "source_records": receipts,
+            }, ensure_ascii=False)
+            try:
+                chunk_corrected, chunk_meta, chunk_trace = query(chunk_subset, chunk_extra)
+                chunk_by_key = {row["记录ID"]: row for row in chunk_corrected}
+                if set(chunk_by_key) != chunk_keys or len(chunk_corrected) != len(chunk_keys):
+                    raise ValueError("证据补全回复记录范围不符。")
+                all_corrected.extend(chunk_corrected)
+                new_trace.extend(chunk_trace)
+                chunk_metas.append(chunk_meta)
+            except SafeStop:
+                raise
+            except (RuntimeError, ValueError, TimeoutError, OSError) as error:
+                if len(chunks) == 1:
+                    raise
+                chunk_detail = f"证据补全第 {chunk_index}/{len(chunks)} 片失败（{type(error).__name__}）：{str(error)[:240]}"
+                print(f"[workbuddy evidence] {chunk_detail}", flush=True)
+                chunk_failures.append(chunk_detail)
+                for key in chunk_keys:
+                    failed_chunk_keys[key] = chunk_detail
+        if not all_corrected:
+            raise RuntimeError("; ".join(chunk_failures) or "证据补全全部切片失败。")
+        metadata: Any = chunk_metas[0] if len(chunks) == 1 else {"chunks": len(chunks), "succeeded_chunks": len(chunk_metas), "chunk_metadata": chunk_metas, "chunk_failures": chunk_failures}
+        if chunk_failures:
+            detail = "; ".join(chunk_failures)
+        state["evidence_repair"]["raw_result_sha256"] = _store(bridge, state, "evidence_repair_raw.json", {
+            "judgments": all_corrected, "metadata": metadata})
         bridge.save(state)
         _store(bridge, state, "evidence_repair_web.json", new_trace)
-        corrected = bind_rows(bridge,state,apply_name_rules(corrected),[*trace,*new_trace])
-        _store(bridge,state,"source_records.json",source_index([*trace,*new_trace]))
+        corrected = bind_rows(bridge, state, apply_name_rules(all_corrected), [*trace, *new_trace])
+        _store(bridge, state, "source_records.json", source_index([*trace, *new_trace]))
         corrected_by_key = {row["记录ID"]: row for row in corrected}
-        if set(corrected_by_key) != set(needed) or len(corrected) != len(needed):
-            raise ValueError("证据补全回复记录范围不符。")
         all_trace = json.dumps([*trace, *new_trace], ensure_ascii=False).lower()
-        all_receipts = source_index([*trace,*new_trace])
+        all_receipts = source_index([*trace, *new_trace])
         for key, row in corrected_by_key.items():
             issue = evidence_issue(row["判断依据"], items[key].get("identity_evidence"),
                                    record=items[key]["input"], category=row["物化特性类别"], name_rule_engine=name_rule_engine)
@@ -428,7 +485,7 @@ def complete_evidence(bridge: Any, state: dict[str, Any], judgments: list[dict[s
                     and assessment.get("source_ref") not in {"input.desc", "local_identity"}
                     and not items[key].get("identity_evidence") and not traced):
                 issue = _untraced_issue([*trace, *new_trace], assessment)
-            if targeted and not issue:
+            if targeted and (not issue or automatic):
                 from category_mapper import to_erp_property
                 initial = raw_assessment(previous[key]["判断依据"])
                 old_cas = initial.get("verified_cas")
@@ -436,13 +493,36 @@ def complete_evidence(bridge: Any, state: dict[str, Any], judgments: list[dict[s
                                            bridge.settings, source_records=all_receipts,
                                            require_query_verification=False)
                 original = to_erp_property(previous[key]["物化特性类别"], bridge.settings)
-                if (not original or entry["decision_origin"] != "rule_engine"
+                if automatic:
+                    arbitrate(name_rule_engine, items[key], resolved, entry, row, bridge.settings)
+                    choice = entry.get("model_adoption") or {}
+                    same_cas = not old_cas or assessment.get("verified_cas") == old_cas
+                    # With no earlier answer, a new input-only proposal can still be saved provisionally.
+                    if (not old_cas and not assessment.get("verified_cas") and assessment.get("status") == "input_only"
+                            and issue in {"", "model_not_searched"} and original in {"", None, "未知类"} and choice.get("pending")
+                            and not choice["placeholder"] and choice["model_category"] != "未知类"):
+                        issue = ""
+                    elif (not entry.get("identity_verified") or not same_cas
+                            or not choice or choice["placeholder"]
+                            or (choice["pending"] and original and original != "未知类")):
+                        issue = "补查未在相同身份下形成有效新依据"
+                elif (not original or entry["decision_origin"] != "rule_engine"
                         or not entry.get("identity_verified")
                         or (old_cas and assessment.get("verified_cas") != old_cas)
                         or to_erp_property(resolved["物化特性类别"], bridge.settings) != original):
                     issue = "补查未能在相同身份下用本地规则证实原建议"
             if issue:
-                corrected_by_key[key] = _failure(row, issue, f"一轮补全后仍未形成合格核验依据：{issue}。{assessment.get('reason', '')}")
+                if automatic:
+                    corrected_by_key[key] = previous[key]
+                    state["evidence_repair"].setdefault("unresolved", {})[key] = issue
+                else:
+                    corrected_by_key[key] = _failure(row, issue, f"一轮补全后仍未形成合格核验依据：{issue}。{assessment.get('reason', '')}")
+        for key, chunk_err in failed_chunk_keys.items():
+            if automatic:
+                corrected_by_key[key] = previous[key]
+                state["evidence_repair"].setdefault("unresolved", {})[key] = chunk_err
+            else:
+                corrected_by_key[key] = _failure(previous[key], "repair_failed", chunk_err)
         completed = [corrected_by_key.get(row["记录ID"], row) for row in judgments]
     except SafeStop:
         raise
@@ -450,11 +530,12 @@ def complete_evidence(bridge: Any, state: dict[str, Any], judgments: list[dict[s
         detail = f"证据补全失败（{type(error).__name__}）：{str(error)[:300]}"
         print(f"[workbuddy evidence] {detail}", flush=True)
         metadata = {"failure": detail}
-        completed = [_failure(row, "repair_failed", detail) if row["记录ID"] in needed else row for row in judgments]
+        completed = judgments if automatic else [
+            _failure(row, "repair_failed", detail) if row["记录ID"] in needed else row for row in judgments]
     digest = _store(bridge, state, "evidence_completed.json", completed)
-    state["evidence_repair"].update(phase="failed" if detail else "completed", result_sha256=digest,
+    state["evidence_repair"].update(phase="failed" if detail and not all_corrected else "completed", result_sha256=digest,
         finished_at=datetime.now().isoformat(), metadata=metadata)
     bridge.save(state)
     bridge.audit.info(json.dumps({"event": "workbuddy_evidence_completed", "batch_id": state["batch_id"],
-                                  "targets": len(needed), "groups": len(groups), "failure": detail}, ensure_ascii=False))
+                                  "targets": len(needed), "groups": len(grouped_items), "chunks": len(chunks), "failure": detail}, ensure_ascii=False))
     return completed, {"evidence_repair_count": 1, "evidence_repair_rows": len(needed)}

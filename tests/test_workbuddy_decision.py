@@ -40,6 +40,59 @@ def trace(text=""):
     return [{"tool":"WebFetch", "output": URL+" "+NAME+" CAS 1750-12-5 "+text}]
 
 
+@pytest.mark.parametrize("code", ["H310", "H 310", "与皮肤接触致命", "Fatal in contact with skin"])
+def test_h310_alone_cannot_authorize_rejection(prepared, code):
+    bridge, state, engine = prepared
+    state.update(dispatch_mode="headless", adopt_explicit_model_category=True)
+    row = model_row(state, "不建议接收类", verified_name=NAME, verified_cas="1750-12-5")
+    row["判断依据"] += f"\n依据{code}推断经皮毒性1类。"
+    result, audit = classify(engine, state["items"][0], row, trace(code), bridge.settings)
+    assert result["物化特性类别"] == "需人工复核"
+    assert audit["decision_origin"] == "h310_missing_proof"
+    assert finalize(bridge, state, [row], trace(code))[0]["物化特性类别"] == "需人工复核"
+
+
+def test_h310_independent_dermal_dose(prepared):
+    bridge, state, engine = prepared
+    row = model_row(state, "剧毒品", verified_name=NAME, verified_cas="1750-12-5")
+    row["判断依据"] += "\nH310。"
+    result, audit = classify(engine, state["items"][0], row, trace("H310; dermal LD50 25 mg/kg"), bridge.settings)
+    assert result["物化特性类别"] == "剧毒品"
+    assert "T-ACU-DERM-001" in audit["rule_result"]["matched_rule_ids"]
+
+
+def test_grouped_range_blocks_model_rejection_even_with_adoption(prepared):
+    bridge, state, _ = prepared
+    state.update(dispatch_mode="headless", adopt_explicit_model_category=True)
+    row = model_row(state, "剧毒品", verified_name=NAME, verified_cas="1750-12-5")
+    result = finalize(bridge, state, [row], trace("dermal LD50 1 000 - 2 000 mg/kg"))[0]
+    assert result["物化特性类别"] == "需人工复核"
+    assert "区间" in result["判断依据"]
+    assert "ld50=0mg/kg" not in result["判断依据"]
+
+
+@pytest.mark.parametrize("basis", ["H310推定经皮毒性1类", "经口LD50=0mg/kg"])
+def test_unverified_original_cannot_override_toxicity_review(prepared, basis):
+    from workbuddy_evidence import record_unverified_judgments
+    bridge, state, _ = prepared
+    state.update(dispatch_mode="headless", adopt_explicit_model_category=True)
+    raw = model_row(state, "拒收类")
+    raw["判断依据"] += "\n" + basis
+    record_unverified_judgments(bridge, state, [raw], [])
+    review = model_row(state, "需人工复核", status="ambiguous")
+    assert finalize(bridge, state, [review])[0]["物化特性类别"] == "需人工复核"
+    saved = json.loads((bridge.batch_path(state) / "rule_decisions.json").read_bytes())
+    assert "model_adoption" not in saved["decisions"][0]
+
+
+def test_h310_does_not_block_independent_h330(prepared):
+    bridge, state, engine = prepared
+    row = model_row(state, "高毒类", verified_name=NAME, verified_cas="1750-12-5")
+    result, audit = classify(engine, state["items"][0], row, trace("H310 H330"), bridge.settings)
+    assert result["物化特性类别"] == "高毒类"
+    assert "BUS-TOX-INH-H330-001" in audit["rule_result"]["matched_rule_ids"]
+
+
 @pytest.mark.parametrize(("policy", "suggestion", "followup", "current", "expected"), [
     (True, "刺激性", None, "", ["刺激性"]),
     (True, "刺激性", None, "普通类", []),
@@ -71,17 +124,36 @@ def test_frozen_model_category_write_policy(prepared, policy, suggestion, follow
         writes.append(category)
         return SimpleNamespace(saved=True, verified=True, detail="模拟回读")
 
-    client = SimpleNamespace(fetch_reagent_detail=lambda _: [record],
-                             save_physicochemical_property_by_id=save)
+    client = SimpleNamespace(
+        fetch_reagent_detail=lambda _: [record],
+        save_physicochemical_property_by_id=save,
+        generate_reagent_library_by_id=lambda _rid, _ident, _cat: {"status": "created_verified", "detail": "模拟入库"},
+    )
     memory = ReagentMemory(bridge.root_dir)
     bridge.process(state, client, memory, dry_run=False, generate_library=True)
     assert writes == expected
     if expected:
         assert state["items"][0]["status"] == "saved"
         assert state["items"][0]["model_adopted_unverified"]
-        assert "library" not in state["items"][0]
+        assert state["items"][0]["library"]["status"] == "created_verified"
         row = memory.find_any(raw_name=state["items"][0]["input"]["试剂名称"])
         assert row["reusable"] == 1 and row["need_manual_review"] == 0 and row["cas"] == ""
+
+
+def test_grignard_name_plan_uses_strong_reactivity_before_halogen(tmp_path):
+    (tmp_path / "config").mkdir()
+    shutil.copy2(ROOT / "config/rules_structured.xlsx", tmp_path / "config/rules_structured.xlsx")
+    bridge = WorkBuddyBridge(tmp_path, {"workbuddy": {"rule_first": {"enabled": True}}})
+    state = bridge.prepare([{"清单号": "SJ001", "_erp_record_id": "2", "试剂名称": "4-氟苄基溴化镁",
+                             "CAS号": "", "序号": "1", "物化特性": "-"}])
+    item = state["items"][0]
+    engine = engine_for(bridge, state)
+    assert "BUS-REA-ORG-MG-001" in item["name_rule_plan"]["matched_rule_ids"]
+    row = model_row(state, "溴碘类", status="input_only", searched=False, source_url="",
+                    verification_basis="erp_input")
+    result, entry = classify(engine, item, row, [], bridge.settings, require_query_verification=False)
+    assert result["物化特性类别"] == "强反应性"
+    assert entry["decision_origin"] == "rule_engine"
 
 
 def test_cyclic_thioether_name_recheck_preserves_formulation_boundary(prepared):
@@ -173,6 +245,116 @@ def test_targeted_repair_requires_rule_proof(prepared):
     assert meta["evidence_repair_rows"] == 1
     assert rows[0]["物化特性类别"] == "高毒类"
     assert finalize(bridge, state, rows, trace() + trace(quote))[0]["物化特性类别"] == "高毒类"
+
+
+def enable_write_first(state):
+    state.update(dispatch_mode="headless", require_query_verification=False, model_solution_judgment=True,
+                 adopt_explicit_model_category=True, targeted_evidence_repair=True)
+    state["items"][0]["model_solution_judgment"] = True
+
+
+@pytest.mark.parametrize("proposal,expected,conflict,reusable", [
+    ("刺激性", "刺激性", False, 1),
+    ("需人工复核", "未知类", False, 0),
+    ("高毒类", "高毒类", True, 0),
+    ("普通类", "异味", True, 0),
+])
+def test_write_first_failed_repair_saves_but_holds_library(prepared, proposal, expected, conflict, reusable):
+    from workbuddy_evidence import complete_evidence
+    from reagent_memory import ReagentMemory
+    bridge, state, _ = prepared
+    enable_write_first(state)
+    item = state["items"][0]
+    row = model_row(state, proposal, status="input_only", searched=False, source_url="",
+                    verification_basis="model_knowledge")
+    if conflict:
+        row = model_row(state, proposal, verified_name=NAME, verified_cas="1750-12-5")
+    receipts = trace() if conflict else []
+    calls = []
+
+    def timeout(*args):
+        calls.append(1)
+        raise TimeoutError("模拟补查超时")
+
+    for _ in range(2):
+        rows, _ = complete_evidence(bridge, state, [row], receipts, timeout, targeted=True)
+    assert calls == [1]
+    final = finalize(bridge, state, rows, receipts)
+    freeze_and_publish_headless_result(bridge, state, final)
+    record = dict(item["input"], _erp_parent_state="wait", 物化特性="")
+    writes = []
+
+    def save(key, category, *args):
+        writes.append((key, category))
+        return SimpleNamespace(saved=True, verified=True, detail="模拟回读")
+
+    memory = ReagentMemory(bridge.root_dir)
+    client = SimpleNamespace(
+        fetch_reagent_detail=lambda _: [record],
+        save_physicochemical_property_by_id=save,
+        generate_reagent_library_by_id=lambda _rid, _ident, _cat: {"status": "created_verified", "detail": "模拟入库"},
+    )
+    bridge.process(state, client, memory, dry_run=False, generate_library=True)
+    assert writes == [("1", expected)]
+    assert item["status"] == "saved" and item["model_adopted_unverified"] and item["library"]["status"] == "created_verified"
+    saved = memory.find_any(raw_name=NAME)
+    assert saved["reusable"] == reusable and bool(saved["conflict"]) == conflict
+
+
+def test_write_first_repair_can_disprove_initial_proposal(prepared):
+    from workbuddy_evidence import complete_evidence
+    bridge, state, _ = prepared
+    enable_write_first(state)
+    fields = dict(verified_name=NAME, verified_cas="1750-12-5")
+    row = model_row(state, "强反应性", **fields)
+    quote = "oral LD50 20 mg/kg"
+    corrected = model_row(state, "高毒类", **fields, rule_facts=[{"source_url": URL, "quote": quote}])
+    rows, _ = complete_evidence(bridge, state, [row], trace(),
+                                lambda *_: ([corrected], {}, trace(quote)), targeted=True)
+    assert finalize(bridge, state, rows, trace() + trace(quote))[0]["物化特性类别"] == "高毒类"
+    audit = json.loads((bridge.batch_path(state) / "rule_decisions.json").read_bytes())
+    assert not audit["decisions"][0]["model_adoption"]["pending"]
+
+
+def test_write_first_new_unverified_answer_replaces_placeholder(prepared):
+    from workbuddy_evidence import complete_evidence
+    bridge, state, _ = prepared
+    enable_write_first(state)
+    fields = dict(status="input_only", searched=False, source_url="", verification_basis="model_knowledge")
+    initial = model_row(state, "需人工复核", **fields)
+    corrected = model_row(state, "刺激性", **fields)
+    rows, _ = complete_evidence(bridge, state, [initial], [], lambda *_: ([corrected], {}, []), targeted=True)
+    assert finalize(bridge, state, rows)[0]["物化特性类别"] == "刺激性"
+    audit = json.loads((bridge.batch_path(state) / "rule_decisions.json").read_bytes())
+    assert audit["decisions"][0]["model_adoption"]["pending"]
+
+
+def test_write_first_rule_fact_wins_without_repair(prepared):
+    from workbuddy_evidence import complete_evidence
+    bridge, state, _ = prepared
+    enable_write_first(state)
+    quote = "oral LD50 20 mg/kg"
+    row = model_row(state, "普通类", verified_name=NAME, verified_cas="1750-12-5",
+                    rule_facts=[{"source_url": URL, "quote": quote}])
+    rows, _ = complete_evidence(bridge, state, [row], trace(quote), lambda *_: pytest.fail("unexpected repair"),
+                                targeted=True)
+    assert finalize(bridge, state, rows, trace(quote))[0]["物化特性类别"] == "高毒类"
+    audit = json.loads((bridge.batch_path(state) / "rule_decisions.json").read_bytes())
+    assert not audit["decisions"][0]["model_adoption"]["pending"]
+
+
+def test_write_first_name_exemption_does_not_clear_higher_hazard(prepared):
+    from workbuddy_decision import arbitrate
+    bridge, state, engine = prepared
+    item = state["items"][0]
+    item["name_rule_plan"] = dict(identity_check_exempt=True, final_category="普通类")
+    row = model_row(state, "刺激性")
+    result = dict(row, 物化特性类别="需人工复核")
+    entry = dict(decision_origin="higher_model_hazard_without_rule_proof",
+                 rule_result={"final_category": "普通类"}, accepted_facts=[])
+    arbitrate(engine, item, result, entry, row, bridge.settings)
+    assert result["物化特性类别"] == "刺激性"
+    assert entry["model_adoption"]["conflict"] and entry["model_adoption"]["pending"]
 
 
 def test_saved_list_audit_checks_frozen_class_and_digest(prepared):

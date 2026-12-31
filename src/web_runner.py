@@ -14,11 +14,12 @@ import threading
 import traceback
 import hashlib
 import uuid
+from collections import Counter, defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator
-from collections.abc import Callable
 
 import pandas as pd
 import yaml
@@ -621,6 +622,7 @@ class AutomationJobManager:
         log_dir = self.root_dir / "data" / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         aggregate_log_path = log_dir / "web_run_stdout.txt"
+        rotate_aggregate_log(aggregate_log_path)
         run_log_path = Path(self._run_log_path) if self._run_log_path else new_run_log_path(action, self.root_dir)
         self._run_log_path = str(run_log_path)
         writer = LineBufferWriter(self.lines, [aggregate_log_path, run_log_path])
@@ -1125,6 +1127,17 @@ class AutomationJobManager:
             except OSError:
                 pass
         self._persist_state()
+
+
+def rotate_aggregate_log(path: Path, *, max_bytes: int = 10 * 1024 * 1024) -> bool:
+    try:
+        if not path.exists() or path.stat().st_size <= max_bytes:
+            return False
+        backup = path.with_name(f"{path.stem}.prev{path.suffix}")
+        os.replace(path, backup)
+        return True
+    except OSError:
+        return False
 
 
 def new_run_log_path(action: str, root_dir: Path = ROOT_DIR) -> Path:
@@ -2543,6 +2556,8 @@ def runtime_config_snapshot() -> dict[str, Any]:
         ),
         "memory_sync_enabled": "true" if sync_config.get("enabled") else "false",
         "memory_sync_base_url": sync_config.get("base_url", ""),
+        "memory_sync_cert_set": bool(sync_config.get("server_cert")),
+        "memory_sync_auto_config": bool((settings.get("memory_sync") or {}).get("auto_config")),
         "memory_sync_remote_dir": sync_config.get("remote_dir", ""),
         "memory_sync_username": os.getenv(str(sync_config.get("username_env") or ""), ""),
         "memory_sync_password_configured": bool(os.getenv(str(sync_config.get("password_env") or ""), "").strip()),
@@ -2770,6 +2785,8 @@ def _save_runtime_config(form: dict[str, str]) -> dict[str, Any]:
     memory_sync = settings.setdefault("memory_sync", {})
     memory_sync["enabled"] = form.get("memory_sync_enabled", "false").strip().lower() == "true"
     memory_sync["provider"] = "webdav"
+    if form.get("memory_sync_auto_config") is not None:
+        memory_sync["auto_config"] = form["memory_sync_auto_config"] == "true"
     memory_sync["base_url"] = (
         form.get("memory_sync_base_url", "").strip()
         or memory_sync.get("base_url")
@@ -2780,6 +2797,11 @@ def _save_runtime_config(form: dict[str, str]) -> dict[str, Any]:
         or memory_sync.get("remote_dir")
         or "reagent-approval-bot"
     )
+    if form.get("memory_sync_clear_cert"):
+        memory_sync.pop("server_cert", None)
+        memory_sync.pop("cert_url", None)
+    elif form.get("memory_sync_cert"):
+        memory_sync.update(server_cert=form["memory_sync_cert"].strip(), cert_url=memory_sync["base_url"])
     memory_sync["username_env"] = "JIANGUOYUN_WEBDAV_USER"
     memory_sync["password_env"] = "JIANGUOYUN_WEBDAV_PASSWORD"
     memory_sync["keep_versions"] = coerce_int(
@@ -2842,6 +2864,131 @@ def coerce_float(value: str, fallback: Any) -> float:
         return float(value)
     except (TypeError, ValueError):
         return float(fallback)
+
+
+ERP_WRITTEN_V1_START = "2026-08-11"
+ERP_WRITTEN_SCOPE = "自 2026-08-11 起，合计 V1 已核验保存和 WorkBuddy 已保存的 ERP 明细。同一明细仅计一次，按最早有据可查的日期归月。"
+
+# (list number, ERP record ID, list sequence, date)
+ErpWriteEvidence = tuple[str, str, str, str]
+
+
+def _extract_workbuddy_saved_records(state_path: Path, batch_name: str) -> list[ErpWriteEvidence]:
+    """Extract deduplication keys and batch date for saved items in a WorkBuddy state.json."""
+    try:
+        payload = json.loads(state_path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return []
+    if not isinstance(payload, dict):
+        return []
+
+    if len(batch_name) >= 8 and batch_name[:8].isdigit():
+        batch_date = f"{batch_name[:4]}-{batch_name[4:6]}-{batch_name[6:8]}"
+    else:
+        batch_date = str(payload.get("submitted_at") or payload.get("updated_at") or "")[:10]
+
+    records: list[ErpWriteEvidence] = []
+    for item in payload.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("status") or "").strip().lower() != "saved":
+            continue
+        inp = item.get("input") or {}
+        if not isinstance(inp, dict):
+            inp = {}
+        ln = str(inp.get("试剂清单号") or "").strip()
+        erp_id = str(inp.get("_erp_record_id") or "").strip()
+        sequence = str(inp.get("序号") or "").strip()
+        if not ln and not erp_id:
+            ln, erp_id = "key", str(item.get("key") or "").strip()
+        if not erp_id and not (ln and sequence):
+            continue
+        records.append((ln, erp_id, sequence, batch_date))
+    return records
+
+
+def _extract_v1_saved_records(path: Path) -> list[ErpWriteEvidence]:
+    try:
+        content = path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return []
+    start = re.search(r"(?m)^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}:\d{2} START suggestions\s*$", content)
+    if not start or start[1] < ERP_WRITTEN_V1_START or "Dry-run mode is enabled;" in content:
+        return []
+    number = ""
+    day = start[1]
+    records: list[ErpWriteEvidence] = []
+    for line in content.splitlines():
+        timestamp = re.match(r"(\d{4}-\d{2}-\d{2})[ T]\d{2}:\d{2}:\d{2}", line)
+        if timestamp:
+            day = timestamp[1]
+        detail = re.match(r"(?:当前清单号:\s*|Processing selected todo detail \d+:\s*|Opening target task detail from todo page \d+:\s*)(SJ\d+)\s*$", line)
+        if detail:
+            number = detail[1]
+            continue
+        if not number:
+            continue
+        api = re.match(r"\[api_property_confirmed\] sequence=(\d+) record_id=(\d+)\b", line)
+        web = re.fullmatch(r"Save verified for sequence (\d+): True \(clicked_save=True\)\s*", line)
+        if api:
+            records.append((number, api[2], api[1], day))
+        elif web:
+            records.append((number, "", web[1], day))
+    return records
+
+
+def _load_erp_written_stats(root_dir: Path, settings: dict[str, Any], today_dt: date,
+                            trend_days: list[date]) -> dict[str, Any]:
+    """Combine verified V1 saves with WorkBuddy saves at ERP detail grain."""
+    workbuddy_cfg = settings.get("workbuddy") if isinstance(settings, dict) else {}
+    batch_rel = str((workbuddy_cfg or {}).get("batch_dir") or "data/workbuddy")
+    batch_dir = root_dir / batch_rel
+
+    evidence: list[ErpWriteEvidence] = []
+    for state_path in batch_dir.glob("*/state.json"):
+        evidence.extend(cached_file_payload(
+            "workbuddy_erp_saved_with_sequence",
+            state_path,
+            lambda p=state_path: _extract_workbuddy_saved_records(p, p.parent.name),
+        ))
+    for log_path in (root_dir / "data" / "logs" / "runs").glob("*_suggestions.log"):
+        evidence.extend(cached_file_payload(
+            "v1_erp_verified_saves", log_path, lambda p=log_path: _extract_v1_saved_records(p),
+        ))
+
+    today_iso = today_dt.isoformat()
+    evidence = [row for row in evidence if row[3] and row[3] <= today_iso]
+    ids_by_sequence: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for number, erp_id, sequence, _ in evidence:
+        if erp_id and number and sequence:
+            ids_by_sequence[number, sequence].add(erp_id)
+    seen_dates: dict[tuple[str, str, str], str] = {}
+    for number, erp_id, sequence, day in evidence:
+        if not erp_id:
+            matches = ids_by_sequence.get((number, sequence), set())
+            if len(matches) > 1:
+                continue  # A reused sequence cannot identify a single ERP line.
+            erp_id = next(iter(matches), "")
+        uid = (number, "id", erp_id) if erp_id else (number, "sequence", sequence)
+        seen_dates[uid] = min(day, seen_dates.get(uid, day))
+    day_counts = Counter(seen_dates.values())
+    months = Counter(day[:7] for day in seen_dates.values())
+
+    return {
+        "total": len(seen_dates),
+        "month": months[today_iso[:7]],
+        "today": day_counts[today_iso],
+        "by_month": dict(sorted(months.items())),
+        "trend": [
+            {
+                "iso": day.isoformat(),
+                "date": day.strftime("%m-%d"),
+                "approved": int(day_counts.get(day.isoformat(), 0)),
+                "review": 0,
+            }
+            for day in trend_days
+        ],
+    }
 
 
 def cockpit_metrics_summary(root_dir: Path = ROOT_DIR) -> dict[str, Any]:
@@ -2962,8 +3109,17 @@ def cockpit_metrics_summary(root_dir: Path = ROOT_DIR) -> dict[str, Any]:
     category_source = "latest_batch" if batch_categories else "memory"
     categories = batch_categories if batch_categories else memory_categories
 
+    erp_written = _load_erp_written_stats(root_dir, settings, today_dt, days)
+
     return {
         "total_processed": total_processed,
+        "erp_written_total": erp_written["total"],
+        "erp_written_month": erp_written["month"],
+        "erp_written_today": erp_written["today"],
+        "erp_written_trend_7d": erp_written["trend"][-7:],
+        "erp_written_trend_180d": erp_written["trend"],
+        "erp_written_by_month": erp_written["by_month"],
+        "erp_written_scope": ERP_WRITTEN_SCOPE,
         "memory_total": memory_total,
         "memory_reusable": memory_reusable,
         "memory_verified": memory_verified,

@@ -882,7 +882,7 @@ class WorkBuddyHeadless:
             from reagent_memory import ReagentMemory
             memory_sources = ReagentMemory.from_settings(bridge.settings, bridge.root_dir).verified_batch_sources(
                 [i["input"]["试剂名称"] for i in state["items"]])
-        representatives, reused, groups = {}, {}, {}
+        representatives, reused, groups, saved_reused = {}, {}, {}, {}
         for item in state["items"]:
             key = item["key"]
             group = classification_key(item["input"]) if state.get("model_solution_judgment") else None
@@ -912,7 +912,17 @@ class WorkBuddyHeadless:
                     continue
             prior = self._judged_groups.get(group)
             if prior and prior[0].get("status") == "saved":
-                reused[group] = prior
+                saved_result = prior[0].get("result")
+                if isinstance(saved_result, dict) and saved_result.get("物化特性类别") and saved_result.get("判断依据"):
+                    preserved = {
+                        "记录ID": key,
+                        "物化特性类别": str(saved_result["物化特性类别"]),
+                        "判断依据": str(saved_result["判断依据"]),
+                    }
+                    saved_reused[key] = preserved
+                    reused[group] = (prior[0], preserved, prior[2])
+                else:
+                    reused[group] = prior
                 continue
             if memory_sources and not item.get("rejudges") and group not in representatives:
                 source = memory_sources.get(item["input"]["试剂名称"])
@@ -1063,18 +1073,19 @@ class WorkBuddyHeadless:
             if (state.get("targeted_evidence_repair") and state.get("rule_first_version")
                     and (self.config.get("evidence_repair") or {}).get("enabled") is True):
                 judgments, meta = complete_evidence(bridge, state, judgments, trace, repair_query,
-                                                    targeted=True)
+                                                    targeted=True, skip_repair_keys=set(saved_reused) or None)
                 repair_meta.update(meta)
         else:
             judgments, repair_meta = complete_evidence(bridge, state, judgments, trace, repair_query,
-                enabled=(self.config.get("evidence_repair") or {}).get("enabled", True) is not False)
+                enabled=(self.config.get("evidence_repair") or {}).get("enabled", True) is not False,
+                skip_repair_keys=set(saved_reused) or None)
         metadata.update(repair_meta)
         from workbuddy_decision import finalize as finalize_decisions
         all_trace = list(trace)
         repair_path = batch_dir / "evidence_repair_web.json"
         if repair_path.is_file():
             all_trace.extend(json.loads(repair_path.read_text(encoding="utf-8")))
-        judgments = finalize_decisions(bridge, state, judgments, all_trace)
+        judgments = finalize_decisions(bridge, state, judgments, all_trace, preserved_rows=saved_reused or None)
         freeze_and_publish_headless_result(bridge, state, judgments)
         return metadata
 

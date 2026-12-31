@@ -163,6 +163,7 @@ class WorkBuddyBridge:
         self.config = settings.get("workbuddy", {}) or {}
         self.directory = self.root_dir / self.config.get("batch_dir", "data/workbuddy")
         self.audit = AuditLogger.from_settings(settings, self.root_dir)
+        self._batch_cache: dict[Path, tuple[int, int, dict[str, Any]]] = {}
 
     def rules_path(self) -> Path:
         path = Path(self.settings.get("paths", {}).get("structured_rules_excel", "config/rules_structured.xlsx"))
@@ -621,11 +622,21 @@ class WorkBuddyBridge:
 
     def batches(self) -> list[dict[str, Any]]:
         batches = []
+        seen: set[Path] = set()
         for path in sorted(self.directory.glob("*/state.json")):
-            state = json.loads(path.read_text(encoding="utf-8"))
-            if path.parent.name != state["batch_id"]:
-                raise ValueError(f"批次目录与状态不一致：{path}")
+            seen.add(path)
+            stat = path.stat()
+            cached = self._batch_cache.get(path)
+            if cached is not None and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+                state = cached[2]
+            else:
+                state = json.loads(path.read_text(encoding="utf-8"))
+                if path.parent.name != state["batch_id"]:
+                    raise ValueError(f"批次目录与状态不一致：{path}")
+                self._batch_cache[path] = (stat.st_mtime_ns, stat.st_size, state)
             batches.append(state)
+        for stale in [p for p in self._batch_cache if p not in seen]:
+            self._batch_cache.pop(stale, None)
         return batches
 
     def has_unsettled_batch(self) -> bool:
@@ -672,6 +683,7 @@ class WorkBuddyBridge:
         temporary = path.with_suffix(".tmp")
         temporary.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
         self._replace_checkpoint(temporary, path)
+        self._batch_cache.pop(path, None)
 
     @staticmethod
     def _replace_checkpoint(temporary: Path, path: Path) -> None:
@@ -1025,6 +1037,51 @@ class WorkBuddyBridge:
         state["response_failure"] = {"code": code, "reason": reason, "at": datetime.now().isoformat(timespec="seconds")}
         self.save(state)
 
+    def release_safe_isolated_batches(self, client: Any, scope: set[str] | None, *, dry_run: bool = False) -> list[str]:
+        """Auto-release protocol_isolated batches when no result was published and all ERP rows remain empty."""
+        released: list[str] = []
+        details: dict[str, list[dict[str, Any]]] = {}
+        for batch in self.batches():
+            if batch.get("status") != ISOLATED_RESPONSE_FAILURE or not batch_in_scope(batch, scope):
+                continue
+            path = self.batch_path(batch)
+            if (batch.get("dispatch_state") != "rejected" or batch.get("headless_pid")
+                    or batch.get("replacement") or batch.get("result_sha256") or batch.get("judgments_sha256")
+                    or (path / "result.xlsx").exists() or (path / JUDGMENTS_NAME).exists() or not batch.get("items")):
+                continue
+            safe = True
+            for item in batch["items"]:
+                identity = item["input"]
+                number = identity["试剂清单号"]
+                if number not in details:
+                    details[number] = client.fetch_reagent_detail(number)
+                matches = [r for r in details[number] if text(r.get("_erp_record_id") or r.get("id")) == identity["_erp_record_id"]]
+                if (len(matches) != 1 or record_identity(matches[0]) != identity
+                        or matches[0].get("_erp_parent_state") != "wait"
+                        or text(matches[0].get("物化特性")) not in EMPTY_PROPERTIES):
+                    safe = False
+                    break
+            if not safe:
+                continue
+            released.append(batch["batch_id"])
+            if dry_run:
+                continue
+            batch["status"] = SUPERSEDED_FAILURE
+            batch["operator_disposition"] = {
+                "reason": DISCARDED_FOR_REJUDGMENT,
+                "task_id": batch["batch_id"],
+                "at": datetime.now().isoformat(timespec="seconds"),
+            }
+            self.save(batch)
+            self.audit.info(json.dumps({
+                "event": "workbuddy_isolated_auto_released",
+                "batch_id": batch["batch_id"],
+                "count": len(batch["items"]),
+            }, ensure_ascii=False))
+            print(f"[workbuddy] 已核验 ERP 为空并自动释放隔离批次：{batch['batch_id']}（{len(batch['items'])} 条），本轮将重新判定。",
+                  flush=True)
+        return released
+
     def load_results(self, state: dict[str, Any]) -> None:
         if state["status"] == ISOLATED_RESPONSE_FAILURE:
             raise ValueError("批次的模型回复未通过校验，禁止导入。")
@@ -1250,7 +1307,9 @@ class WorkBuddyBridge:
             checkpoint("WorkBuddy 明细安全点", batch_id=state["batch_id"])
             if item["status"] in {"saved", "review"} or item.get("error_code") == "SAVED_DECISION_MISMATCH":
                 continue
-            if item["key"] in changed_categories:
+            model_decision = model_decisions.get(item["key"])
+            changed = item["key"] in changed_categories
+            if changed and not (model_decision and "pending" in model_decision):
                 reason = changed_categories[item["key"]]
                 if not dry_run:
                     memory.record_workbuddy_result(state["batch_id"], item["key"], item["input"], item["result"],
@@ -1285,7 +1344,6 @@ class WorkBuddyBridge:
                                                named_pure_plan=item.get("named_pure_plan"),
                                                require_query_verification=(state.get("dispatch_mode") != "headless"
                                                                            or state.get("require_query_verification") is not False))
-            model_decision = model_decisions.get(item["key"])
             if name_issue and not model_decision:
                 if not dry_run:
                     item["evidence_issue_code"] = (raw_assessment(basis).get("evidence_issue_code")
@@ -1295,7 +1353,9 @@ class WorkBuddyBridge:
                     print(f"[workbuddy preview] {item['input']['试剂名称']}：{name_issue}，不写 ERP。")
                 continue
             candidates = [c for c in erp_candidates_for_rule_category(category, self.settings) if c in erp_property_options(self.settings)]
-            model_only = bool(model_decision and (name_issue or model_decision["overrode_rule_category"]))
+            conflict = changed or bool(model_decision and model_decision.get("conflict"))
+            model_only = bool(model_decision and (
+                name_issue or conflict or model_decision.get("pending", model_decision["overrode_rule_category"])))
             if dry_run:
                 peer = text(item.get("existing_peer_category"))
                 if peer not in EMPTY_PROPERTIES and len(candidates) == 1 and peer != candidates[0]:
@@ -1307,9 +1367,14 @@ class WorkBuddyBridge:
                 item["model_adopted_unverified"] = True
                 self.audit.info(json.dumps({"event": "workbuddy_explicit_model_category",
                     "batch_id": state["batch_id"], "record_id": item["key"], "category": category,
-                    "rule_category": model_decision["rule_category"], "identity_issue": name_issue}, ensure_ascii=False))
+                    "rule_category": model_decision["rule_category"], "identity_issue": name_issue,
+                    "conflict": conflict, "previous_disagreement": changed}, ensure_ascii=False))
             # Store model provenance separately from manually verified memory.
-            memory.record_workbuddy_result(state["batch_id"], item["key"], item["input"], result, category_only=model_only)
+            # An ERP placeholder is not a model classification to learn from.
+            memory_result = (dict(result, 物化特性类别="需人工复核")
+                             if model_decision and model_decision.get("placeholder") else result)
+            memory.record_workbuddy_result(state["batch_id"], item["key"], item["input"], memory_result,
+                                           category_only=model_only, conflict=conflict)
             if category in REVIEW_CATEGORIES:
                 self._record(state, item, "review", "判定", "MODEL_UNRESOLVED", result["判断依据"])
                 continue
@@ -1343,7 +1408,7 @@ class WorkBuddyBridge:
                 current = text(matches[0].get("物化特性"))
                 if current == target:
                     if item.get("write_started"):
-                        memory.record_workbuddy_result(state["batch_id"], item["key"], identity, result, synced=True,
+                        memory.record_workbuddy_result(state["batch_id"], item["key"], identity, memory_result, synced=True,
                                                        verified_spelling=item.get("verified_spelling"), category_only=model_only)
                         self._record(state, item, "saved", "回读", "", "上次写入结果已在 ERP 中确认。")
                     else:
@@ -1362,7 +1427,7 @@ class WorkBuddyBridge:
                 self.save(state)  # Durable before sending a non-idempotent request.
                 outcome = client.save_physicochemical_property_by_id(identity["_erp_record_id"], target, {**identity, "最终建议类别": target}, matches[0])
                 if outcome.saved and outcome.verified:
-                    memory.record_workbuddy_result(state["batch_id"], item["key"], identity, result, synced=True,
+                    memory.record_workbuddy_result(state["batch_id"], item["key"], identity, memory_result, synced=True,
                                                    verified_spelling=item.get("verified_spelling"), category_only=model_only)
                     self._record(state, item, "saved", "回读", "", outcome.detail)
                 else:
@@ -1380,7 +1445,7 @@ class WorkBuddyBridge:
             if state.get("generate_library"):
                 for item in state["items"]:
                     checkpoint("试剂库生成前安全点", batch_id=state["batch_id"])
-                    if item["status"] != "saved" or item.get("manual_save_only") or item.get("model_adopted_unverified"):
+                    if item["status"] != "saved" or item.get("manual_save_only"):
                         continue
                     library = item.get("library") or {}
                     if library.get("status") in LIBRARY_DONE:
@@ -1403,7 +1468,6 @@ class WorkBuddyBridge:
             reviews = sum(pending_model_review(item) for item in state["items"])
             blocked = sum(not pending_model_review(item) and (
                 item["status"] != "saved" or (state.get("generate_library") and not item.get("manual_save_only")
-                                             and not item.get("model_adopted_unverified")
                                              and (item.get("library") or {}).get("status") not in LIBRARY_DONE)
             ) for item in state["items"])
             state["status"] = "needs_attention" if blocked else "review_pending" if reviews else "completed"

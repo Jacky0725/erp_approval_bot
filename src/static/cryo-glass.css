@@ -1740,6 +1740,82 @@
     font-family: var(--font-mono);
   }
 
+  .cockpit-kpi-card--interactive {
+    position: relative;
+  }
+
+  .cockpit-kpi-card-link {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    border-radius: inherit;
+  }
+
+  .cockpit-kpi-card-link:focus-visible {
+    outline: 2px solid var(--teal);
+    outline-offset: 2px;
+  }
+
+  .cockpit-kpi-card--interactive .cockpit-kpi-top,
+  .cockpit-kpi-card--interactive .cockpit-kpi-main,
+  .cockpit-kpi-card--interactive .cockpit-kpi-foot {
+    position: relative;
+    z-index: 2;
+    pointer-events: none;
+  }
+
+  .kpi-scope-tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--r-md, var(--radius));
+    background: var(--surface-muted, var(--line-soft));
+    border: 1px solid var(--line-soft);
+    flex-shrink: 0;
+    pointer-events: auto;
+  }
+
+  .kpi-scope-btn {
+    height: 22px;
+    padding: 0 8px;
+    border: 1px solid transparent;
+    border-radius: calc(var(--r-md, 6px) - 2px);
+    background: transparent;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all var(--t-fast, 150ms ease);
+  }
+
+  .kpi-scope-btn:hover {
+    color: var(--ink);
+    background: var(--hover-surface, var(--line-soft));
+  }
+
+  .kpi-scope-btn.active {
+    background: var(--teal-soft);
+    border-color: var(--teal-line, var(--teal));
+    color: var(--teal);
+    font-weight: 600;
+  }
+
+  .kpi-scope-btn:focus-visible {
+    outline: 2px solid var(--teal);
+    outline-offset: 1px;
+  }
+
+  .kpi-top-meta {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
   .kpi-sparkline {
     width: clamp(88px, 32cqi, 138px);
     height: clamp(34px, 12cqi, 46px);

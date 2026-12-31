@@ -1178,3 +1178,24 @@ def test_web_rejudgment_endpoint_is_local_and_rejects_active_tasks(bridge, monke
         assert json.loads(response.body)["erp_written"] is False
         assert bridge.prepare(source)["items"][0]["rejudges"]
     assert not client.writes
+
+
+def test_release_safe_isolated_batches_only_when_erp_empty_and_no_results(bridge):
+    from workbuddy_bridge import DISCARDED_FOR_REJUDGMENT, ISOLATED_RESPONSE_FAILURE, SUPERSEDED_FAILURE
+
+    source = records(2)
+    safe_batch = bridge.prepare(source)
+    bridge.isolate_response_failure(safe_batch, code="protocol_error", reason="空记录ID")
+
+    # Keeps isolated when any ERP row already has a category
+    classified = [{**source[0], "物化特性": "普通类"}, source[1]]
+    assert bridge.release_safe_isolated_batches(Client(classified), {"SJ001"}) == []
+    assert bridge.batches()[0]["status"] == ISOLATED_RESPONSE_FAILURE
+
+    # Releases when all ERP rows are empty and wait
+    released = bridge.release_safe_isolated_batches(Client(source), {"SJ001"})
+    assert released == [safe_batch["batch_id"]]
+    updated = bridge.batches()[0]
+    assert updated["status"] == SUPERSEDED_FAILURE
+    assert updated["operator_disposition"]["reason"] == DISCARDED_FOR_REJUDGMENT
+    assert bridge.prepare(source)["batch_id"] != safe_batch["batch_id"]

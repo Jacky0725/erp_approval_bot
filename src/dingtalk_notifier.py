@@ -224,6 +224,18 @@ def workbuddy_unapproved_items(
                     "reason_code": "library_confirm",
                     "maintenance_only": True,
                 })
+            elif item.get("model_adopted_unverified"):
+                collected.append({
+                    "list_number": str(item_input.get("试剂清单号") or item_input.get("清单号") or "").strip(),
+                    "sequence": str(item_input.get("序号") or "").strip(),
+                    "reagent_name": str(item_input.get("试剂名称") or "").strip(),
+                    "cas": str(item_input.get("CAS号") or "").strip(),
+                    "reason": "已写入ERP及试剂库，待人工复核",
+                    "error_code": "MODEL_UNVERIFIED_REVIEW",
+                    "stage": "复核提醒",
+                    "reason_code": "model_unverified_review",
+                    "maintenance_only": True,
+                })
     return collected
 
 

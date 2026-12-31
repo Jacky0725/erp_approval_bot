@@ -1,5 +1,19 @@
 # 2026-12-09 当前进展
 
+## 空瓶豁免与多组分混合物逐组分核验链路修复（代码与专项回归完成，未重启服务）
+
+- 根因定位（清单 `SJ202612090004` / 批次 `20261209_152328_89b21636` 3 条未审批）：序号 13 `Cycloheximide(空瓶)` 已命中 `BUS-NOR-EMPTY-BOTTLE-001` 但未接入 `workbuddy_name_policy` 豁免路径，被 `model_not_searched` 拦截；序号 50/51 两条 `酚氯仿` 为苯酚-氯仿混合液，模型将来源写在 `rule_facts` 且顶层 `source_url`/`verified_cas` 为空，下游证据追踪与规则判定均为单实体假设，触发 `untraced_search_evidence`。
+- 空瓶/非试剂容器豁免：`src/workbuddy_name_policy.py` 新增 `CONTAINER_RULE_IDS`（`BUS-NOR-EMPTY-BOTTLE-001`、`BUS-NOR-NONREAGENT-CONTAINER-001`），在 `name_rule_decision()` 中衔接 `RuleEngine._explicit_non_reagent_container_rule()`，空瓶覆盖不再要求核验原盛装物；含内容物声明、带有效 CAS 的通用容器及规则停用时仍不豁免。同步更新 `src/workbuddy_identity.py` 提示词。
+- 多组分混合物逐组分核验与规则汇总：
+  - `src/workbuddy_sources.py` 新增 `bind_mixture_components()` 并接入 `bind_identity()`，支持显式 `components` 或按 `rule_facts[].entity_cas` 归组（2-6 个独立有效 CAS），要求每个组分均绑定到实际 `source_records` 单 CAS 回执，否则整体不通过。
+  - `src/workbuddy_identity.py` 与 `src/workbuddy_evidence.py` 支持 `source_ref="mixture_components"` 的结构校验、逐组分来源回执追踪与留存截断检测；拒绝已有 ERP 有效 CAS 或本地唯一身份走多组分路径。
+  - `src/workbuddy_decision.py` 新增 `_classify_mixture()`，对每个组分独立抽取原文/危险代码并执行 `RuleEngine.classify()`，按 `engine.priority` 汇总最终类别并在 `rule_decisions.json` 记录 `component_decisions`；同步更新提示词。
+  - `src/reagent_memory.py` 对 `mixture_components` 清空单 CAS，避免写入单个组分 CAS。
+- 验证结果：
+  - 内存中以真实批次 `20261209_152328_89b21636` 原始数据验证 3 条记录：`Cycloheximide(空瓶)` → `普通类`（`rule_engine`），两条 `酚氯仿` → `刺激性`（`rule_engine`，`mixture_components`，`BUS-IRR-PHENOL-001`），`identity_result_issue` 均为空。
+  - 7 个 WorkBuddy 专项测试文件（`test_workbuddy_name_policy.py`、`test_workbuddy_decision.py`、`test_workbuddy_evidence.py`、`test_workbuddy_identity.py`、`test_workbuddy_sources.py`、`test_workbuddy_bridge.py`、`test_workbuddy_headless.py`）运行 240 passed、1 failed（新增用例断言 `missing_evidence` 实际返回更准确的 `untraced_search_evidence`）；修正断言后重跑 `test_workbuddy_name_policy.py` + `test_workbuddy_decision.py` 30 passed（52.17s），期间未改业务源码。`git diff --check` 通过。
+- 边界与后续：未修改历史批次文件、未触发真实 ERP 写入、未重启常驻服务、未提交发布；常驻服务需后续受控重启后生效，且未运行全仓 1500+ 用例与真实 ERP 端到端。
+
 ## 用户授权存储清理（已完成，不改业务源码）
 
 - 初始盘点：data约1537.55 MiB、dist约6414.65 MiB、.codex_tmp约1156.33 MiB。最大冗余来自旧打包中间文件，并非当前运行日志；历史发布包、数据库备份与恢复证据不按大小删除。

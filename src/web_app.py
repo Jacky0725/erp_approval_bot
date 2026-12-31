@@ -33,7 +33,7 @@ from update_checker import (
     download_update,
     launch_verified_updater,
 )
-from memory_sync import MemorySyncError
+from memory_sync import MemorySyncError, MemorySyncService, certificate_context
 from erp_api_client import normalize_erp_write_backend
 from web_runner import (
     CONFIG_PATH,
@@ -53,6 +53,7 @@ from web_runner import (
     manager,
     memory_summary,
     memory_sync_status,
+    memory_sync_service,
     memory_sync_versions,
     normalize_web_write_mode,
     normalize_pipeline_version,
@@ -89,6 +90,7 @@ load_dotenv(ENV_PATH, override=True)
 security = WebSecurity(ticket_ttl_seconds=60)
 maintenance_benchmark_lock = threading.Lock()
 update_operation_lock = threading.Lock()
+config_backup_lock = threading.Lock()
 
 
 def _idle_cleanup():
@@ -522,6 +524,25 @@ def api_memory_sync_status(check_remote: bool = False) -> JSONResponse:
     return JSONResponse(memory_sync_status(check_remote=check_remote))
 
 
+@app.post("/api/memory/sync/certificate")
+def api_memory_certificate(address: Annotated[str, Form()]) -> JSONResponse:
+    from memory_sync import read_nas_certificate
+
+    try:
+        return JSONResponse(read_nas_certificate(address.strip()))
+    except MemorySyncError as error:
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from error
+
+
+@app.post("/api/memory/sync/folders")
+def api_memory_folders(parent: Annotated[str, Form()] = "") -> JSONResponse:
+    try:
+        service = memory_sync_service(ROOT_DIR)
+        return JSONResponse({"folders": service.folders(parent)})
+    except MemorySyncError as error:
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from error
+
+
 @app.post("/api/memory/sync/test")
 def api_memory_sync_test() -> JSONResponse:
     try:
@@ -701,6 +722,33 @@ async def api_set_codebuddy_global_model(request: Request) -> JSONResponse:
     return JSONResponse(result)
 
 
+def save_settings_and_backup(form: dict) -> tuple[dict, str]:
+    # Serialize saves and readback, but never hold the job manager lock during network I/O.
+    with config_backup_lock:
+        old = load_settings()
+        old_sync = old.get("memory_sync") or {}
+        before = None
+        if old_sync.get("enabled") and old_sync.get("auto_config"):
+            with suppress(ValueError, OSError):
+                before = config_transfer.encode_dav(old, ENV_PATH, "")
+        snapshot = save_runtime_config(form)
+        if not snapshot.get("memory_sync_auto_config"):
+            return snapshot, ""
+        try:
+            settings = load_settings()
+            sync = settings.get("memory_sync") or {}
+            if not sync.get("enabled") or not sync.get("auto_config"):
+                return snapshot, ""
+            blob = config_transfer.encode_dav(settings, ENV_PATH, "")
+            if before == blob and sync == old_sync and not form.get("memory_sync_password"):
+                return snapshot, ""
+            service = MemorySyncService(root_dir=ROOT_DIR, settings=settings)
+            service.configuration(encrypted=False, upload=blob)
+        except (MemorySyncError, OSError, ValueError):
+            return snapshot, "failed"
+        return snapshot, "verified"
+
+
 @app.post("/api/settings")
 def api_settings(
     workbuddy_config_present: Annotated[str, Form()] = "",
@@ -766,7 +814,10 @@ def api_settings(
     dingtalk_admin_user_ids: Annotated[str, Form()] = "",
     dingtalk_management_group_ids: Annotated[str, Form()] = "",
     memory_sync_enabled: Annotated[str, Form()] = "",
+    memory_sync_auto_config: Annotated[str | None, Form()] = None,
     memory_sync_base_url: Annotated[str, Form()] = "",
+    memory_sync_cert: Annotated[str, Form()] = "",
+    memory_sync_clear_cert: Annotated[str, Form()] = "",
     memory_sync_remote_dir: Annotated[str, Form()] = "",
     memory_sync_username: Annotated[str, Form()] = "",
     memory_sync_password: Annotated[str, Form()] = "",
@@ -804,9 +855,13 @@ def api_settings(
                 "auto_cleanup": auto_cleanup, "snapshot_days": snapshot_days, "log_days": log_days}
     try:
         operational_controls(controls)
+        if memory_sync_cert:
+            if memory_sync_clear_cert or not memory_sync_base_url.strip().startswith("https://"):
+                raise ValueError("请填写 HTTPS 地址，导入证书时不要同时选择恢复系统验证。")
+            certificate_context(memory_sync_cert)
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
-    snapshot = save_runtime_config(
+    snapshot, backup = save_settings_and_backup(
         {
             **controls,
             **({"workbuddy_executable": workbuddy_executable,
@@ -873,7 +928,10 @@ def api_settings(
             "dingtalk_admin_user_ids": dingtalk_admin_user_ids,
             "dingtalk_management_group_ids": dingtalk_management_group_ids,
             "memory_sync_enabled": normalize_checkbox(memory_sync_enabled),
+            "memory_sync_auto_config": normalize_checkbox(memory_sync_auto_config) if memory_sync_auto_config is not None else None,
             "memory_sync_base_url": memory_sync_base_url,
+            "memory_sync_cert": memory_sync_cert,
+            "memory_sync_clear_cert": memory_sync_clear_cert,
             "memory_sync_remote_dir": memory_sync_remote_dir,
             "memory_sync_username": memory_sync_username,
             "memory_sync_password": memory_sync_password,
@@ -898,6 +956,7 @@ def api_settings(
         {
             "saved": True,
             "runtime": snapshot,
+            "config_backup": backup,
             "scheduler": scheduler.status(),
             "dingtalk_stream": dingtalk_stream_bot.status(),
         }
@@ -932,10 +991,44 @@ def configuration_binding(blob: bytes) -> dict[str, str]:
 @app.post("/api/settings/import")
 def api_import_configuration(profile: Annotated[UploadFile, File()], passphrase: Annotated[str, Form()],
                              ticket: Annotated[str, Form()]) -> JSONResponse:
-    from workbuddy_bridge import WorkBuddyBridge
-
     blob = profile.file.read(config_transfer.MAX_BYTES + 1)
     value = config_transfer.decrypt_profile(blob, passphrase)
+    return apply_configuration(blob, value, ticket)
+
+
+@app.post("/api/settings/webdav/{action}")
+def dav_configuration(action: str, passphrase: Annotated[str, Form()] = "",
+                      mode: Annotated[str, Form()] = "", ticket: Annotated[str, Form()] = ""):
+    if action not in {"upload", "preview", "apply"} or mode not in {"public", "encrypted"}:
+        raise HTTPException(400, "无效的配置操作。")
+    encrypted = mode == "encrypted"
+    if encrypted != bool(passphrase):
+        raise HTTPException(400, "请核对备份类型和配置口令。")
+    with manager._lock:
+        if manager.running:
+            raise HTTPException(409, "请等待当前任务结束。")
+        settings = load_settings()
+        service = MemorySyncService(root_dir=ROOT_DIR, settings=settings)
+        upload = config_transfer.encode_dav(settings, ENV_PATH, passphrase) if action == "upload" else None
+    try:
+        blob = service.configuration(encrypted=encrypted, upload=upload)
+    except MemorySyncError as error:
+        message = "远端没有此类备份，请核对目录和备份类型。" if error.status_code == 404 else (
+            "请先启用并保存 WebDAV，检查 HTTPS 地址、账号、应用密码和读写权限。")
+        raise HTTPException(error.status_code, message) from None
+    if action == "upload":
+        return {"verified": True}
+    value = config_transfer.decode_dav(blob, passphrase)
+    if action == "preview":
+        with manager._lock:
+            local = load_settings()
+            _, _, changes = config_transfer.merge_profile(value, local, ENV_PATH)
+            return {"changes": changes, **security.issue_ticket("dav_import", configuration_binding(blob))}
+    return apply_configuration(blob, value, ticket, operation="dav_import")
+
+
+def apply_configuration(blob: bytes, value: dict, ticket: str, *, operation="settings_import"):
+    from workbuddy_bridge import WorkBuddyBridge
     with manager._lock:
         if manager.running or TaskControl(ROOT_DIR).has_unsettled_recovery():
             raise HTTPException(status_code=409, detail="存在正在运行或等待恢复的任务，不能导入配置。")
@@ -944,7 +1037,7 @@ def api_import_configuration(profile: Annotated[UploadFile, File()], passphrase:
         with bridge.exclusive():
             if bridge.has_unsettled_batch():
                 raise HTTPException(status_code=409, detail="存在未收尾的 WorkBuddy 批次或 ERP 操作，不能导入配置。")
-            security.consume_ticket(ticket, "settings_import", configuration_binding(blob))
+            security.consume_ticket(ticket, operation, configuration_binding(blob))
             merged, updates, changes = config_transfer.merge_profile(value, settings, ENV_PATH)
             if changes:
                 config_transfer.apply_profile(ROOT_DIR, CONFIG_PATH, ENV_PATH, merged, updates)

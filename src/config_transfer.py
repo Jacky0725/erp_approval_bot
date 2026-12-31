@@ -43,6 +43,7 @@ ENV_KEYS = SECRET_KEYS | {
 # Each section is limited to its portable leaf fields. Runtime trust and file paths stay local.
 SETTING_FIELDS = {
     "app": {"dry_run": bool},
+    "workbuddy.headless": {"max_workers": int, "rules_mode": str, "reuse_verified_local": bool},
     "browser": {"headless": bool},
     "workbuddy": {"batch_size": int, "result_timeout_seconds": int, "max_write_attempts": int,
                   "reuse_chat": bool, "compact_rules": bool, "freeze_web_todo_scope": bool},
@@ -143,6 +144,50 @@ def export_profile(settings: dict, env_path: Path, *, environment: dict | None =
                                                    if source.get(key) is not None}}
 
 
+DAV_PUBLIC_SETTINGS = {
+    "workbuddy.headless.max_workers", "workbuddy.headless.rules_mode", "workbuddy.headless.reuse_verified_local",
+    "browser.headless", "workbuddy.batch_size", "workbuddy.result_timeout_seconds",
+    "workbuddy.max_write_attempts", "workbuddy.reuse_chat", "workbuddy.compact_rules",
+    "workbuddy.freeze_web_todo_scope", "llm.model", "llm.timeout_seconds", "llm.max_retries",
+    "dingtalk_stream.corp_id", "dingtalk_stream.agent_id", "dingtalk_stream.robot_code",
+    "dingtalk_chat.model", "dingtalk_chat.timeout_seconds", "dingtalk_chat.context_turns",
+    "maintenance.audit_log_max_bytes",
+}
+DAV_PUBLIC_ENV = {"ERP_USERNAME", "DINGTALK_STREAM_CLIENT_ID", "LLM_MODEL", "SILICONFLOW_MODEL"}
+
+
+def dav_profile(profile: dict, *, encrypted: bool) -> dict:
+    # The destination must retain its own connection to the backup store.
+    return {
+        "settings": {k: v for k, v in profile["settings"].items()
+                     if not k.startswith("memory_sync.") and (encrypted or k in DAV_PUBLIC_SETTINGS)},
+        "env": {k: v for k, v in profile["env"].items()
+                if not k.startswith("JIANGUOYUN_") and (encrypted or k in DAV_PUBLIC_ENV)},
+    }
+
+
+def encode_dav(settings: dict, env_path: Path, passphrase: str) -> bytes:
+    profile = dav_profile(export_profile(settings, env_path), encrypted=bool(passphrase))
+    merge_profile(profile, settings, env_path)
+    if passphrase:
+        return encrypt_profile(profile, passphrase)
+    return json.dumps(profile, ensure_ascii=False, sort_keys=True, allow_nan=False).encode()
+
+
+def decode_dav(blob: bytes, passphrase: str) -> dict:
+    if len(blob) > MAX_BYTES:
+        raise ConfigTransferError("远端配置文件过大。")
+    try:
+        profile = decrypt_profile(blob, passphrase) if passphrase else json.loads(blob.decode("utf-8"))
+        if (not isinstance(profile, dict) or set(profile) != {"settings", "env"}
+                or not all(isinstance(v, dict) for v in profile.values())
+                or profile != dav_profile(profile, encrypted=bool(passphrase))):
+            raise ConfigTransferError("远端配置含不允许同步的字段。")
+        return profile
+    except (UnicodeError, json.JSONDecodeError, RecursionError):
+        raise ConfigTransferError("远端配置格式错误。") from None
+
+
 def _validate(key: str, value, kind: type) -> None:
     if key == "dingtalk_chat.persona_prompt":
         valid = isinstance(value, str) and len(value) <= MAX_PERSONA_PROMPT_LENGTH and "\0" not in value
@@ -159,7 +204,11 @@ def _validate(key: str, value, kind: type) -> None:
         valid = type(value) is bool
     if not valid:
         raise ConfigTransferError(f"配置字段类型或取值无效：{key}")
-    if key in {"approval.write_mode", "scheduler.approval_write_mode", "APPROVAL_WRITE_MODE"}:
+    if key == "workbuddy.headless.max_workers":
+        valid = value in {1, 2, 3}
+    elif key == "workbuddy.headless.rules_mode":
+        valid = value in {"inline", "fork", "files"}
+    elif key in {"approval.write_mode", "scheduler.approval_write_mode", "APPROVAL_WRITE_MODE"}:
         valid = value in WRITE_MODES
     elif key in {"approval.erp_write_backend", "ERP_WRITE_BACKEND"}:
         valid = value in WRITE_BACKENDS

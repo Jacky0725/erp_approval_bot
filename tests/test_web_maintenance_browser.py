@@ -10,6 +10,12 @@ from playwright.sync_api import sync_playwright, expect
 def test_policy_and_maintenance_controls_in_desktop_and_mobile(tmp_path, monkeypatch):
     import web_app
     import web_runner
+    import config_transfer
+
+    monkeypatch.setattr(web_app, "ENV_PATH", tmp_path / ".env")
+    monkeypatch.setattr(web_app, "CONFIG_PATH", tmp_path / "settings.yaml")
+    for key in config_transfer.ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
 
     settings = {"approval": {"enable_llm_manual_review_advice": True, "llm_manual_review_advice_mode": "on_demand",
                              "adopt_llm_second_opinion_when_rule_unresolved": True},
@@ -60,7 +66,14 @@ def test_policy_and_maintenance_controls_in_desktop_and_mobile(tmp_path, monkeyp
                     path = parsed.path
                     if path == "/api/status":
                         route.fulfill(json=status)
-                    elif path in {"/settings", "/api/settings", "/api/llm/providers"} or path.startswith("/static/") or path.startswith("/api/maintenance/"):
+                    elif path == "/api/memory/sync/certificate":
+                        route.fulfill(json={"sha256": "a"*64, "pem": "sample-cert"})
+                    elif path == "/api/settings/workbuddy/detect":
+                        route.fulfill(json={"candidates": [{"path": "D:/Tools/WorkBuddy.exe", "source": "running"}]})
+                    elif path == "/api/settings/webdav/preview":
+                        route.fulfill(json={"ticket": "preview", "changes": [
+                            {"field": "ERP_USERNAME", "before": "", "after": "example"}]})
+                    elif path in {"/settings", "/api/settings", "/api/settings/export", "/api/settings/import/preview", "/api/llm/providers"} or path.startswith("/static/") or path.startswith("/api/maintenance/"):
                         response = client.request(route.request.method, path + ("?"+parsed.query if parsed.query else ""),
                             content=route.request.post_data_buffer, headers=route.request.all_headers())
                         route.fulfill(status=response.status_code, headers=dict(response.headers), body=response.content)
@@ -68,6 +81,20 @@ def test_policy_and_maintenance_controls_in_desktop_and_mobile(tmp_path, monkeyp
                         route.fulfill(json={})
                 page.route("**/*", fulfill)
                 page.goto("http://localhost:8000/settings")
+                expect(page.locator('[name="workbuddy_executable"]')).to_have_value("D:/Tools/WorkBuddy.exe")
+                page.get_by_role("tab", name="钉钉与云同步").click()
+                address = page.locator('[name="memory_sync_base_url"]')
+                original = address.input_value()
+                address.fill("https://192.168.1.2:5006")
+                page.once("dialog", lambda dialog: dialog.dismiss())
+                page.locator("#readDavCert").click()
+                expect(page.locator("#readDavCert")).to_be_enabled()
+                expect(page.locator("#davCertHint")).to_have_text("")
+                page.once("dialog", lambda dialog: dialog.accept())
+                page.locator("#readDavCert").click()
+                expect(page.locator("#davCertHint")).to_contain_text("请保存设置")
+                address.fill(original)
+                expect(page.locator("#davCertHint")).to_have_text("")
                 page.get_by_role("tab", name="审批与定时").click()
                 expect(page.locator('[name="llm_manual_review_advice_mode"]')).to_have_value("on_demand")
                 expect(page.locator('[name="adopt_llm_second_opinion_when_rule_unresolved"]')).to_be_checked()
@@ -77,6 +104,33 @@ def test_policy_and_maintenance_controls_in_desktop_and_mobile(tmp_path, monkeyp
                 expect(page.locator("#advicePolicyHint")).to_contain_text("运行时")
                 page.get_by_role("tab", name="维护与迁移").click()
                 expect(page.locator("#configTransferPassphrase")).to_be_hidden()
+                page.locator("#configTransfer").get_by_role("button", name="展开").click()
+                page.locator("#exportConfigButton").click()
+                expect(page.locator("#configTransferMessage")).to_contain_text("12")
+                page.locator("#configTransferPassphrase").fill("test-only-configuration")
+                with page.expect_download(timeout=7000) as download:
+                    page.locator("#exportConfigButton").click()
+                assert download.value.suggested_filename.endswith(".rabconfig")
+                sample = tmp_path / "test.rabconfig"
+                download.value.save_as(sample)
+                # Chromium's intercepted multipart body omits disk-backed file bytes.
+                assert sample.read_bytes().startswith(config_transfer.HEADER)
+                page.locator("#configTransferFile").set_input_files({
+                    "name": sample.name, "mimeType": "application/octet-stream", "buffer": sample.read_bytes()})
+                page.locator("#configTransferPassphrase").fill("test-only-configuration")
+                page.locator("#previewConfigButton").click()
+                expect(page.locator("#configTransferMessage")).to_contain_text("核对差异")
+                expect(page.locator("#configTransferChanges")).to_contain_text("ERP_USERNAME")
+                page.locator("#configTransferPassphrase").fill("")
+                page.locator("#davConfigPreview").click()
+                expect(page.locator("#applyConfigButton")).to_be_visible()
+                expect(page.locator("#configTransferChanges")).to_contain_text("example")
+                page.locator("#davConfigMode").select_option("encrypted")
+                expect(page.locator("#applyConfigButton")).to_be_hidden()
+                page.locator("#davConfigUpload").click()
+                expect(page.locator("#configTransferMessage")).to_contain_text("12")
+                assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+                page.locator("#configTransfer").get_by_role("button", name="收起").click()
                 page.get_by_label("单文件归档大小（MiB）").fill("1025")
                 page.locator("#settingsAuditLog").get_by_role("button", name="收起").click()
                 expect(page.get_by_label("单文件归档大小（MiB）")).to_be_hidden()

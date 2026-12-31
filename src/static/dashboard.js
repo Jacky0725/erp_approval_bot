@@ -599,6 +599,8 @@
       const message = document.querySelector("#configTransferMessage");
       const changes = document.querySelector("#configTransferChanges");
       const apply = document.querySelector("#applyConfigButton");
+      const davMode = document.querySelector("#davConfigMode");
+      let previewRemote = false;
       let previewTicket = "";
       let pending = false;
       function clearConfigPreview() {
@@ -608,12 +610,22 @@
       }
       passphrase.addEventListener("input", clearConfigPreview);
       profile.addEventListener("change", clearConfigPreview);
+      davMode.addEventListener("change", clearConfigPreview);
 
-      async function transferConfig(action) {
+      async function transferConfig(action, remote = false) {
         if (pending) return;
         const data = new FormData();
-        data.set("passphrase", passphrase.value);
-        if (action !== "export") {
+        if ((!remote || davMode.value === "encrypted") && passphrase.value.length < 12) {
+          message.textContent = "请填写至少 12 个字符的配置口令。导入时使用导出时的口令。";
+          passphrase.focus();
+          return;
+        }
+        if (remote) {
+          data.set("mode", davMode.value);
+          if (action === "upload" && !window.confirm("将用本机已保存的配置替换同类型云端备份，确认上传？")) return;
+        }
+        data.set("passphrase", remote && davMode.value === "public" ? "" : passphrase.value);
+        if (!remote && action !== "export") {
           if (!profile.files[0]) { message.textContent = "请先选择配置文件。"; return; }
           data.set("profile", profile.files[0]);
         }
@@ -623,15 +635,19 @@
         }
         clearConfigPreview();
         pending = true;
-        message.textContent = "";
-        const endpoint = action === "preview" ? "import/preview" : action;
+        message.textContent = remote ? "正在连接 WebDAV…" : "";
+        const endpoint = remote ? "webdav/" + (action === "import" ? "apply" : action)
+                                : action === "preview" ? "import/preview" : action;
         try {
           const response = await fetch("/api/settings/" + endpoint, {method: "POST", body: data});
           if (!response.ok) {
             const error = await response.json();
             throw new Error(typeof error.detail === "string" ? error.detail : "配置操作失败。");
           }
-          if (action === "export") {
+          if (action === "upload") {
+            passphrase.value = "";
+            message.textContent = "云端配置备份已回读验证。";
+          } else if (action === "export") {
             const url = URL.createObjectURL(await response.blob());
             const link = document.createElement("a");
             link.href = url;
@@ -639,7 +655,7 @@
             link.click();
             setTimeout(() => URL.revokeObjectURL(url), 1000);
             passphrase.value = "";
-            message.textContent = "加密配置已下载。";
+            message.textContent = "已发起加密配置下载。预览导入时请重新填写相同口令并选择 .rabconfig 文件。";
           } else if (action === "preview") {
             const result = await response.json();
             for (const row of result.changes) {
@@ -648,6 +664,8 @@
               changes.append(item);
             }
             previewTicket = result.ticket;
+            previewRemote = remote;
+            apply.textContent = remote ? "确认应用云端配置" : "确认应用配置";
             apply.hidden = !result.changes.length;
             message.textContent = result.changes.length ? "请核对差异后应用。预览有效期为 60 秒。" : "配置一致，无需导入。";
           } else {
@@ -662,7 +680,9 @@
       }
       on("#exportConfigButton", "click", () => transferConfig("export"));
       on("#previewConfigButton", "click", () => transferConfig("preview"));
-      on("#applyConfigButton", "click", () => transferConfig("import"));
+      on("#davConfigUpload", "click", () => transferConfig("upload", true));
+      on("#davConfigPreview", "click", () => transferConfig("preview", true));
+      on("#applyConfigButton", "click", () => transferConfig("import", previewRemote));
     }
 
     on("#stopRunButton", "click", async () => {
@@ -901,6 +921,69 @@
       }, 800);
     }
 
+    let pendingDavCert = null;
+    function discardDavCert() {
+      pendingDavCert = null;
+      setText("#davCertHint", "");
+    }
+    on('[name="memory_sync_base_url"]', "input", discardDavCert);
+    on('[name="memory_sync_clear_cert"]', "change", discardDavCert);
+    on("#davCertFile", "change", discardDavCert);
+    on("#readDavCert", "click", async () => {
+      const field = settingsForm.elements.namedItem("memory_sync_base_url");
+      const address = field.value.trim();
+      const button = document.querySelector("#readDavCert");
+      button.disabled = true;
+      discardDavCert();
+      setText("#davCertHint", "正在读取证书，不发送账号密码…");
+      try {
+        const body = new FormData();
+        body.set("address", address);
+        const response = await fetch("/api/memory/sync/certificate", {method: "POST", body});
+        const data = await response.json();
+        if (!response.ok) throw new Error(apiErrorMessage(data));
+        if (field.value.trim() !== address) return;
+        if (!window.confirm(`确认信任 ${address} 的证书？\nSHA-256：${data.sha256}\n首次连接无法自动确认设备身份，请核对指纹。证书变化后将停止同步。`)) {
+          discardDavCert();
+          return;
+        }
+        pendingDavCert = {address, pem: data.pem};
+        document.querySelector("#davCertFile").value = "";
+        settingsForm.elements.namedItem("memory_sync_clear_cert").checked = false;
+        setText("#davCertHint", "证书已确认，请保存设置。");
+      } catch (error) {
+        setText("#davCertHint", error.message);
+      } finally {
+        button.disabled = false;
+      }
+    });
+    const davFolders = document.querySelector("#davFolders");
+    async function browseDav(parent) {
+      const body = new FormData();
+      body.set("parent", parent);
+      const button = document.querySelector("#browseDav");
+      button.disabled = davFolders.disabled = true;
+      try {
+        const response = await fetch("/api/memory/sync/folders", { method: "POST", body });
+        const result = await response.json();
+        if (!response.ok) throw new Error(apiErrorMessage(result));
+        davFolders.replaceChildren(new Option(parent || "选择共享文件夹", ""),
+          ...result.folders.map(path => new Option(path, path)));
+        davFolders.hidden = !result.folders.length;
+        setMemorySyncMessage(parent ? "目录已填入，可继续选择子目录。请保存设置。" : result.folders.length ? "请选择目录。" : "无可见目录，请检查账号权限。");
+      } catch (error) {
+        setMemorySyncMessage(error.message, true);
+      } finally {
+        button.disabled = davFolders.disabled = false;
+      }
+    }
+    on("#browseDav", "click", () => browseDav(""));
+    on("#davFolders", "change", () => {
+      if (!davFolders.value) return;
+      settingsForm.elements.namedItem("memory_sync_remote_dir").value = davFolders.value;
+      browseDav(davFolders.value);
+    });
+
     on("#testMemorySyncButton", "click", async () => {
       await runMemorySyncAction("/api/memory/sync/test", "正在测试连接...");
     });
@@ -1124,6 +1207,13 @@
     });
     const detectWorkBuddy = document.querySelector("#detectWorkBuddy");
     const workbuddyDetectionState = document.querySelector("#workbuddyDetectionState");
+    const desktopOptions = document.querySelector("#desktopOptions");
+    const clientInput = settingsForm?.elements.namedItem("workbuddy_executable");
+    function autoDetectClient() {
+      if (desktopOptions?.open && clientInput && !clientInput.value && !detectWorkBuddy?.disabled) {
+        detectWorkBuddy?.click();
+      }
+    }
     detectWorkBuddy?.addEventListener("click", async () => {
       detectWorkBuddy.disabled = true;
       workbuddyCandidates.hidden = true;
@@ -1138,13 +1228,20 @@
           ({ path, source }) => new Option(`${path}（${sources[source] || source}）`, path),
         ));
         workbuddyCandidates.hidden = !candidates.length;
-        workbuddyDetectionState.textContent = candidates.length ? `找到 ${candidates.length} 个候选` : "未检测到客户端，可填写完整路径。";
+        if (candidates.length === 1 && clientInput && !clientInput.value) {
+          clientInput.value = candidates[0].path;
+          workbuddyDetectionState.textContent = "已自动检测，请确认路径后保存。";
+        } else {
+          workbuddyDetectionState.textContent = candidates.length ? `找到 ${candidates.length} 个候选` : "未检测到客户端，可填写完整路径。";
+        }
       } catch (error) {
         workbuddyDetectionState.textContent = error.message || "检测失败";
       } finally {
         detectWorkBuddy.disabled = false;
       }
     });
+    desktopOptions?.addEventListener("toggle", autoDetectClient);
+    autoDetectClient();
     workbuddyCandidates?.addEventListener("change", () => {
       if (!workbuddyCandidates.value) return;
       settingsForm.elements.namedItem("workbuddy_executable").value = workbuddyCandidates.value;
@@ -1311,7 +1408,32 @@
       const revision = settingsRevision;
       let response, payload;
       try {
-        response = await fetch("/api/settings", { method: "POST", body: new FormData(settingsForm) });
+        const body = new FormData(settingsForm);
+        body.set("memory_sync_auto_config", String(settingsForm.elements.namedItem("memory_sync_auto_config").checked));
+        const certInput = document.querySelector("#davCertFile");
+        const file = certInput?.files[0];
+        if (pendingDavCert && pendingDavCert.address === body.get("memory_sync_base_url")?.trim()) {
+          body.set("memory_sync_cert", pendingDavCert.pem);
+        }
+        if (file) {
+          const pem = file.size <= 16384 ? (await file.text()).trim() : "";
+          if (!/^-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----$/.test(pem)) {
+            state.textContent = "请选择单张服务器公证书 cert.pem，不要上传私钥或压缩包。";
+            state.className = "save-state error";
+            button.disabled = false;
+            return;
+          }
+          body.set("memory_sync_cert", pem);
+        }
+        response = await fetch("/api/settings", { method: "POST", body });
+        if (response.ok && certInput) {
+          if (body.has("memory_sync_cert") || body.has("memory_sync_clear_cert")) {
+            setText("#davCertState", body.has("memory_sync_cert") ? "指定证书" : "系统验证");
+            discardDavCert();
+          }
+          certInput.value = "";
+          settingsForm.elements.namedItem("memory_sync_clear_cert").checked = false;
+        }
         payload = await response.json();
       } catch (_) {
         state.textContent = "未收到保存结果，请核对设置后再试。";
@@ -1329,8 +1451,9 @@
         state.textContent = "已保存提交时的设置，仍有新的未保存更改。";
         return;
       }
-      state.textContent = "已保存";
-      state.className = "save-state saved";
+      state.textContent = payload.config_backup === "verified" ? "已保存，常用配置已备份到 WebDAV" :
+        payload.config_backup === "failed" ? "本机已保存，云端备份失败，请检查连接后手动备份。" : "已保存";
+      state.className = payload.config_backup === "failed" ? "save-state failed" : "save-state saved";
       if (workbuddyDetectionState) {
         workbuddyDetectionState.textContent = payload.runtime?.workbuddy_executable && !payload.runtime.workbuddy_path_valid
           ? "已保存的客户端路径无效。" : "";

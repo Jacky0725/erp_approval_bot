@@ -1,6 +1,12 @@
 from __future__ import annotations
 
 import json
+import http.client
+import hashlib
+import ipaddress
+import socket
+import ssl
+import xml.etree.ElementTree as ET
 import os
 import shutil
 import sqlite3
@@ -52,6 +58,8 @@ def memory_sync_config(settings: dict[str, Any] | None) -> dict[str, Any]:
     return {
         "enabled": bool(configured.get("enabled", False)),
         "provider": str(configured.get("provider") or "webdav"),
+        "server_cert": configured.get("server_cert", ""),
+        "cert_url": configured.get("cert_url", ""),
         "base_url": str(configured.get("base_url") or "https://dav.jianguoyun.com/dav/"),
         "remote_dir": str(configured.get("remote_dir") or "reagent-approval-bot"),
         "username_env": str(configured.get("username_env") or "JIANGUOYUN_WEBDAV_USER"),
@@ -60,6 +68,75 @@ def memory_sync_config(settings: dict[str, Any] | None) -> dict[str, Any]:
         "auto_upload_after_memory_change": bool(configured.get("auto_upload_after_memory_change", False)),
         "check_remote_on_startup": bool(configured.get("check_remote_on_startup", False)),
     }
+
+
+def read_nas_certificate(address: str) -> dict[str, str]:
+    """Unauthenticated handshake only. Never send WebDAV requests on this socket."""
+    try:
+        url = urllib.parse.urlsplit(address)
+        host = ipaddress.IPv4Address(url.hostname or "")
+        port = url.port or 443
+        if (url.scheme != "https" or url.username is not None or url.query or url.fragment
+                or not any(host in ipaddress.ip_network(net) for net in
+                           ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))):
+            raise ValueError
+    except ValueError as exc:
+        raise MemorySyncError("请填写 NAS 的 HTTPS 内网 IPv4 地址和端口。") from exc
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    try:
+        with socket.create_connection((str(host), port), timeout=5) as sock:
+            with ctx.wrap_socket(sock, server_hostname=str(host)) as tls:
+                der = tls.getpeercert(binary_form=True)
+        pem = ssl.DER_cert_to_PEM_cert(der)
+        certificate_context(pem)
+    except (OSError, ValueError) as exc:
+        raise MemorySyncError("读取证书失败，请检查 ZeroTier 连接和 NAS 的 HTTPS 端口。") from exc
+    return {"pem": pem, "sha256": hashlib.sha256(der).hexdigest()}
+
+
+def certificate_context(pem: str) -> tuple[ssl.SSLContext, bytes]:
+    from cryptography import x509
+
+    try:
+        if len(pem) > 16384 or pem.count("-----BEGIN") != 1 or "PRIVATE" in pem:
+            raise ValueError
+        der = ssl.PEM_cert_to_DER_cert(pem.strip())
+        cert = x509.load_der_x509_certificate(der)
+        if any(isinstance(ext.value, x509.BasicConstraints) and ext.value.ca for ext in cert.extensions):
+            raise ValueError
+    except (ValueError, x509.DuplicateExtension) as exc:
+        raise ValueError("请选择群晖服务器 cert.pem 公证书，不要选择 CA、证书链或私钥。") from exc
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    # Only this leaf is trusted. Exact DER identity replaces DNS matching for ZeroTier IPs.
+    ctx.check_hostname = False
+    ctx.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+    ctx.load_verify_locations(cadata=der)
+    return ctx, der
+
+
+class _PinnedHandler(urllib.request.HTTPSHandler):
+    def __init__(self, pem: str):
+        super().__init__()
+        self.context, self.expected = certificate_context(pem)
+
+    def https_open(self, req):
+        expected = self.expected
+
+        class Connection(http.client.HTTPSConnection):
+            def connect(self):
+                super().connect()
+                if self.sock.getpeercert(binary_form=True) != expected:
+                    self.close()
+                    raise ssl.SSLCertVerificationError("WebDAV certificate changed")
+
+        return self.do_open(Connection, req, context=self.context)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
 
 
 class MemorySyncService:
@@ -129,12 +206,36 @@ class MemorySyncService:
         self._ensure_enabled()
         self._ensure_credentials()
         self._ensure_remote_dirs()
+        manifest = self.fetch_manifest(default={})
         return {
             "ok": True,
             "message": "WebDAV 连接成功。",
             "local": self.local_summary(),
-            "remote": self.status(check_remote=True).get("remote") or {},
+            "remote": manifest.get("latest") or {},
         }
+
+    def configuration(self, *, encrypted: bool, upload: bytes | None = None) -> bytes:
+        from config_transfer import MAX_BYTES
+
+        self._ensure_enabled()
+        self._ensure_credentials()
+        name = "settings.rabconfig" if encrypted else "settings.public.json"
+        url = self._remote_url(name)
+        if urllib.parse.urlsplit(url).scheme != "https":
+            raise MemorySyncError("配置备份仅支持 HTTPS WebDAV。")
+        if upload is not None:
+            if not upload or len(upload) > MAX_BYTES:
+                raise MemorySyncError("配置文件大小无效。")
+            self._ensure_remote_dirs()
+            result = self._request("PUT", url, upload, {"Content-Type": "application/octet-stream"})
+            if result.status not in (200, 201, 204):
+                raise MemorySyncError("WebDAV 未确认配置上传。")
+        result = self._request("GET", url, None, {"Cache-Control": "no-cache"})
+        if result.status != 200 or not result.body or len(result.body) > MAX_BYTES:
+            raise MemorySyncError("WebDAV 配置读取失败或文件大小无效。")
+        if upload is not None and upload != result.body:
+            raise MemorySyncError("配置上传后回读不一致，请重新核对。")
+        return result.body
 
     def upload(self) -> dict[str, Any]:
         self._ensure_enabled()
@@ -332,6 +433,33 @@ class MemorySyncService:
         if not self._username() or not self._password():
             raise MemorySyncError("WebDAV 用户名或应用密码未配置。", status_code=400)
 
+    def folders(self, parent: str) -> list[str]:
+        self._ensure_enabled()
+        self._ensure_credentials()
+        parts = parent.strip("/").split("/") if parent.strip("/") else []
+        if any(p in ("", ".", "..") or "\\" in p for p in parts):
+            raise MemorySyncError("目录无效。")
+        url = self._remote_url_from_parts(parts).rstrip("/") + "/"
+        response = self._request("PROPFIND", url, None, {"Depth": "1"})
+        try:
+            text = response.body.decode("utf-8-sig")
+            if "<!DOCTYPE" in text or "\x00" in text:
+                raise ValueError
+            root = ET.fromstring(text)
+        except (ValueError, ET.ParseError) as exc:
+            raise MemorySyncError("无法解析目录，请确认地址指向 WebDAV 服务。") from exc
+        prefix = urllib.parse.unquote(urllib.parse.urlsplit(url).path)
+        names = set()
+        for item in root.findall("{DAV:}response"):
+            if item.find(".//{DAV:}resourcetype/{DAV:}collection") is None:
+                continue
+            href = item.findtext("{DAV:}href") or ""
+            path = urllib.parse.unquote(urllib.parse.urlsplit(urllib.parse.urljoin(url, href)).path)
+            name = path[len(prefix):].rstrip("/")
+            if path.startswith(prefix) and name not in ("", ".", "..") and "/" not in name and "\\" not in name:
+                names.add("/".join([*parts, name]))
+        return sorted(names)
+
     def _ensure_remote_dirs(self) -> None:
         segments = self._remote_dir_segments()
         for index in range(1, len(segments) + 1):
@@ -352,9 +480,7 @@ class MemorySyncService:
                     raise
                 if attempt == 3:
                     raise MemorySyncError(
-                        "WebDAV 远端目录创建失败：父目录不存在。请检查 WebDAV 地址是否为 "
-                        "https://dav.jianguoyun.com/dav/，远端目录不要填写不存在的多级路径；"
-                        "建议先使用 reagent-approval-bot，或在坚果云中手动创建父目录。",
+                        "WebDAV 远端目录创建失败：父目录不存在。请核对共享文件夹名称和写入权限。",
                         status_code=409,
                     ) from error
                 time.sleep(0.5)
@@ -365,7 +491,7 @@ class MemorySyncService:
         try:
             self._request("MKCOL", self._remote_url_from_parts(parts), None, {})
         except MemorySyncError as error:
-            if error.status_code == 405 or (error.status_code == 409 and self._remote_path_exists(parts)):
+            if error.status_code in (405, 409) and self._remote_path_exists(parts):
                 return
             raise
 
@@ -390,6 +516,8 @@ class MemorySyncService:
         return self._remote_url_from_parts(parts)
 
     def _remote_url_from_parts(self, parts: list[str]) -> str:
+        if any(p in (".", "..") for p in parts):
+            raise MemorySyncError("远端目录不能包含 . 或 .. 路径段。")
         base = self.config["base_url"].rstrip("/") + "/"
         encoded = "/".join(urllib.parse.quote(part.strip("/")) for part in parts)
         return urllib.parse.urljoin(base, encoded)
@@ -409,19 +537,42 @@ class MemorySyncService:
         return self.request_func(method, url, data, request_headers)
 
     def _urllib_request(self, method: str, url: str, data: bytes | None, headers: dict[str, str]) -> WebDavResponse:
+        base = self.config["base_url"].rstrip("/") + "/"
+        parsed = urllib.parse.urlsplit(base)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+                or parsed.query or parsed.fragment or not url.startswith(base)):
+            raise MemorySyncError("请填写 HTTPS WebDAV 地址，不含账号、密码或查询参数。")
+        handlers = [_NoRedirect()]
+        if self.config["server_cert"]:
+            if self.config["cert_url"].rstrip("/") + "/" != base:
+                raise MemorySyncError("WebDAV 地址已变更，请重新导入服务器证书或恢复系统验证。")
+            handlers.append(_PinnedHandler(self.config["server_cert"]))
         request = urllib.request.Request(url=url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310 - user configured WebDAV URL
+            with urllib.request.build_opener(*handlers).open(request, timeout=30) as response:
+                from config_transfer import MAX_BYTES
+                if method == "PROPFIND":
+                    body = response.read(4194305)
+                    if len(body) > 4194304:
+                        raise MemorySyncError("目录内容过多，请手动填写路径。")
+                    return WebDavResponse(response.status, dict(response.headers.items()), body)
+                bounded = url.endswith(("/settings.rabconfig", "/settings.public.json"))
                 return WebDavResponse(
                     status=int(response.status),
                     headers=dict(response.headers.items()),
-                    body=response.read(),
+                    body=response.read(MAX_BYTES + 1) if bounded else response.read(),
                 )
         except urllib.error.HTTPError as error:
-            body = error.read()
-            message = body.decode("utf-8", errors="replace").strip() or error.reason
+            body = error.read(4096).decode("utf-8", errors="replace")
+            message = {401: "用户名或密码错误", 403: "无权限访问，请检查 WebDAV 和共享文件夹权限",
+                       404: "文件或目录不存在", 405: "请检查 WebDAV 服务地址和目录创建权限",
+                       409: "父目录不存在或目录冲突"}.get(error.code, "请检查 WebDAV 地址和服务状态")
+            if error.code == 409 and _looks_like_missing_ancestor(body):
+                message += " (AncestorsNotFound)"
             raise MemorySyncError(f"WebDAV 请求失败（{error.code}）：{message}", status_code=int(error.code)) from error
         except OSError as error:
+            if isinstance(getattr(error, "reason", error), ssl.SSLCertVerificationError):
+                raise MemorySyncError("证书验证失败，请核对地址、有效期，或重新导入群晖 WebDAV 对应的 cert.pem。", status_code=502) from error
             raise MemorySyncError(f"WebDAV 连接失败：{error}", status_code=502) from error
 
     def _basic_auth_header(self) -> str:

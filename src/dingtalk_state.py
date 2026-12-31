@@ -18,8 +18,10 @@ class DingTalkState:
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.path, timeout=5)
+        connection = sqlite3.connect(self.path, timeout=15.0)
         try:
+            connection.execute("PRAGMA busy_timeout=15000")
+            connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("PRAGMA synchronous=FULL")
             connection.execute("CREATE TABLE IF NOT EXISTS deliveries (message_key TEXT PRIMARY KEY, state TEXT NOT NULL, effectful INTEGER NOT NULL, created_at REAL NOT NULL)")
             connection.execute("CREATE TABLE IF NOT EXISTS task_targets (task_id TEXT PRIMARY KEY, binding TEXT NOT NULL, created_at REAL NOT NULL)")

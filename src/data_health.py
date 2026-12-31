@@ -235,7 +235,7 @@ def _audit_memory(paths: DataHealthPaths, settings: dict[str, Any], include_rows
 
     memory = ReagentMemory.from_settings(settings, paths.root_dir)
     memory._ensure_schema()  # noqa: SLF001 - audit must inspect the current SQLite schema safely.
-    with closing(sqlite3.connect(paths.memory_path)) as conn:
+    with closing(sqlite3.connect(paths.memory_path, timeout=15.0)) as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute("SELECT * FROM reagent_memory ORDER BY id").fetchall()
     summary["memory_rows"] = len(rows)

@@ -1296,3 +1296,89 @@ def test_codebuddy_global_model_read_write_preserves_secrets_and_rejects_corrupt
         assert resp.status_code == 200
         assert resp.json()["model"] == "deepseek-v4-pro"
         assert json.loads(settings_file.read_text(encoding="utf-8"))["env"] == original["env"]
+
+
+def test_run_workbuddy_loop_auto_releases_safe_isolated_batch_on_next_run(tmp_path, monkeypatch):
+    import approval_flow
+    import workbuddy_reconciliation
+    from browser_bot import BrowserBot
+    from types import SimpleNamespace
+    from workbuddy_bridge import WorkBuddyBridge
+
+    bridge, isolated = _prepare_isolated_batch(tmp_path)
+    source = [dict(item["input"], 物化特性="", _erp_parent_state="wait") for item in isolated["items"]]
+    bridge.isolate_response_failure(isolated, code="protocol_error", reason="空记录ID")
+
+    settings = bridge.settings
+    settings["workbuddy"].update(dispatch_mode="headless", write_enabled=True)
+    bot = BrowserBot(settings=settings, root_dir=tmp_path)
+    bot.target_list_numbers = [source[0]["试剂清单号"]]
+    bot.dry_run_enabled = lambda: False
+    bot.auto_pass_enabled = lambda: False
+    bot.approval_write_mode = lambda: "multi_page"
+    bot.erp_write_backend = lambda: "api_write_with_web_verify"
+    bot.run_after_login_capture = lambda _png, _html, fn: fn(object())
+
+    client = SimpleNamespace(protocol="odoo_jsonrpc", write_enabled=lambda: True, fetch_reagent_detail=lambda _: list(source))
+    monkeypatch.setattr(approval_flow, "ErpApiClient", lambda *_: client)
+    monkeypatch.setattr(workbuddy_reconciliation, "reconcile", lambda *_: None)
+    monkeypatch.setattr(WorkBuddyBridge, "check_before_dispatch", lambda *_, **__: [])
+    monkeypatch.setattr(WorkBuddyBridge, "require_safe_continuation", lambda *_: None)
+    monkeypatch.setattr(WorkBuddyBridge, "reconciled_batch", lambda *_: False)
+    monkeypatch.setattr(WorkBuddyBridge, "matched_records", lambda *_args, **_kw: list(source))
+    seen_batches = []
+
+    def execute(_self, _bridge, state, **_options):
+        seen_batches.append(state["batch_id"])
+        return {}
+
+    def process(self, state, *_args, **_options):
+        state["status"] = "completed"
+        self.save(state)
+
+    monkeypatch.setattr(wh.WorkBuddyHeadless, "execute_batch", execute)
+    monkeypatch.setattr(WorkBuddyBridge, "process", process)
+    bot.run_workbuddy_loop()
+
+    assert len(seen_batches) == 1
+    assert seen_batches[0] != isolated["batch_id"]
+    from workbuddy_bridge import SUPERSEDED_FAILURE
+    old_state = next(b for b in bridge.batches() if b["batch_id"] == isolated["batch_id"])
+    assert old_state["status"] == SUPERSEDED_FAILURE
+
+
+def test_execute_batch_preserves_saved_sibling_without_repair(tmp_path, monkeypatch):
+    from workbuddy_consistency import classification_key
+    from workbuddy_decision import VERSION as RULE_FIRST_VERSION
+
+    bridge, state = _prepare_isolated_batch(tmp_path)
+    state["model_solution_judgment"] = True
+    state["rule_first_version"] = RULE_FIRST_VERSION
+    state["require_query_verification"] = True
+    bridge.save(state)
+
+    headless = wh.WorkBuddyHeadless({"enabled": True, "mode": "headless"})
+    for item in state["items"]:
+        prior_item = {
+            "key": "prior-" + item["key"][:8],
+            "status": "saved",
+            "input": dict(item["input"], _erp_record_id="prior-" + item["input"]["_erp_record_id"], 序号="0"),
+            "result": {
+                "记录ID": "prior-" + item["key"][:8],
+                "物化特性类别": "普通类",
+                "判断依据": '身份核验：{"status":"input_only","reason":"已知普通试剂","source_url":"","searched":false,"verification_basis":"model_knowledge"}\n规则：普通类',
+            },
+        }
+        group_key = (state["rules_sha256"], classification_key(item["input"]))
+        headless._judged_groups[group_key] = (prior_item, prior_item["result"], ())
+
+    called_repair = []
+    monkeypatch.setattr(headless, "_run_process", lambda *_, **__: (_ for _ in ()).throw(AssertionError("should not invoke CLI")))
+    monkeypatch.setattr(wh, "complete_evidence",
+                        lambda _b, _s, rows, _t, _q, **_kw: (called_repair.append(_kw.get("skip_repair_keys")), (rows, {"evidence_repair_count": 0}))[1])
+    monkeypatch.setattr("workbuddy_decision.engine_for", lambda *_: None)
+    headless.execute_batch(bridge, state)
+    assert called_repair == [{item["key"] for item in state["items"]}]
+    judgments = json.loads((bridge.batch_path(state) / "judgments.json").read_text(encoding="utf-8"))
+    assert len(judgments) == len(state["items"])
+    assert all(j["物化特性类别"] == "普通类" for j in judgments)

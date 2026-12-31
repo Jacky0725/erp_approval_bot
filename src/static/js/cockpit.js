@@ -90,6 +90,70 @@
     `;
   }
 
+  const ERP_SCOPE_KEY = "reagent_ui_erp_written_scope";
+  const VALID_ERP_SCOPES = new Set(["all", "month"]);
+  let activeErpScope = "all";
+  try {
+    const savedScope = localStorage.getItem(ERP_SCOPE_KEY);
+    if (savedScope && VALID_ERP_SCOPES.has(savedScope)) activeErpScope = savedScope;
+  } catch (_) {}
+  let latestErpWritten = { total: null, month: null, today: null };
+
+  function parseNumericText(text) {
+    const cleaned = String(text || "").replace(/[^\d]/g, "");
+    return cleaned ? Number(cleaned) : null;
+  }
+
+  function applyActiveErpScope() {
+    const tabsWrap = document.getElementById("cockpitErpScopeTabs");
+    if (tabsWrap) {
+      tabsWrap.querySelectorAll(".kpi-scope-btn").forEach((btn) => {
+        const isActive = btn.dataset.erpScope === activeErpScope;
+        btn.classList.toggle("active", isActive);
+        btn.setAttribute("aria-pressed", isActive ? "true" : "false");
+      });
+    }
+    if (latestErpWritten.total === null || latestErpWritten.month === null) return;
+    const totalEl = document.getElementById("cockpitTotalProcessed");
+    const counterpartEl = document.getElementById("cockpitErpCounterpart");
+    if (activeErpScope === "month") {
+      if (totalEl) totalEl.textContent = formatNumber(latestErpWritten.month);
+      if (counterpartEl) counterpartEl.textContent = `累计 ${formatNumber(latestErpWritten.total)} 条`;
+    } else {
+      if (totalEl) totalEl.textContent = formatNumber(latestErpWritten.total);
+      if (counterpartEl) counterpartEl.textContent = `本月 ${formatNumber(latestErpWritten.month)} 条`;
+    }
+  }
+
+  function initErpScopeTabs() {
+    const totalEl = document.getElementById("cockpitTotalProcessed");
+    const counterpartEl = document.getElementById("cockpitErpCounterpart");
+    if (latestErpWritten.total === null) {
+      const ssrTotal = parseNumericText(totalEl?.textContent);
+      const ssrMonth = parseNumericText(counterpartEl?.textContent);
+      if (ssrTotal !== null && ssrMonth !== null) {
+        latestErpWritten = { total: ssrTotal, month: ssrMonth, today: null };
+      }
+    }
+    applyActiveErpScope();
+    const tabsWrap = document.getElementById("cockpitErpScopeTabs");
+    if (!tabsWrap || tabsWrap.dataset.bound === "1") return;
+    tabsWrap.dataset.bound = "1";
+    tabsWrap.addEventListener("click", (e) => {
+      const btn = e.target.closest(".kpi-scope-btn");
+      if (!btn) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const scope = btn.dataset.erpScope;
+      if (!scope || !VALID_ERP_SCOPES.has(scope) || scope === activeErpScope) return;
+      activeErpScope = scope;
+      try {
+        localStorage.setItem(ERP_SCOPE_KEY, scope);
+      } catch (_) {}
+      applyActiveErpScope();
+    });
+  }
+
   const TREND_RANGE_KEY = "reagent_ui_trend_range";
   const VALID_RANGES = new Set(["15d", "30d", "3m", "6m"]);
   let activeTrendRange = "15d";
@@ -136,14 +200,14 @@
         const label = String(item.date || "");
         return {
           label,
-          tooltipTitle: `${label} 审批统计`,
+          tooltipTitle: `${label} 写入统计`,
           approved,
           review,
         };
       });
       const totalCount = points.reduce((s, p) => s + p.approved + p.review, 0);
       return {
-        title: safeRange === "30d" ? "近30日审批吞吐趋势" : "近15日审批吞吐趋势",
+        title: safeRange === "30d" ? "近30日 ERP 写入趋势" : "近15日 ERP 写入趋势",
         modeLabel: "按日聚合",
         points,
         totalCount,
@@ -171,7 +235,7 @@
       }
       const totalCount = points.reduce((s, p) => s + p.approved + p.review, 0);
       return {
-        title: "近3个月审批吞吐趋势",
+        title: "近3个月 ERP 写入趋势",
         modeLabel: "按周聚合（13周）",
         points,
         totalCount,
@@ -207,7 +271,7 @@
     });
     const totalCount = points.reduce((s, p) => s + p.approved + p.review, 0);
     return {
-      title: "近半年审批吞吐趋势",
+      title: "近半年 ERP 写入趋势",
       modeLabel: "按自然月聚合",
       points,
       totalCount,
@@ -360,7 +424,7 @@
       const [px, py] = pt;
       const total = Number(item.approved || 0) + Number(item.review || 0);
       const titleStr = item.tooltipTitle || `${item.label || item.date || ""} 审批统计`;
-      const valStr = `${formatNumber(total)} 条 · 复核 ${formatNumber(item.review || 0)}`;
+      const valStr = `已写入 ${formatNumber(total)} 条`;
       const maxUnits = Math.max(estimateVisualUnits(titleStr), estimateVisualUnits(valStr));
       const boxW = Math.max(170, Math.min(256, Math.round(maxUnits * 7.6 + 28)));
       const boxH = 44;
@@ -413,7 +477,7 @@
     if (metaEl) {
       metaEl.textContent = rawTrendDaily.length
         ? `${series.modeLabel} · 合计 ${formatNumber(series.totalCount)} 条`
-        : `${series.modeLabel} · 记忆库与复核实时聚合`;
+        : `${series.modeLabel} · V1 与 WorkBuddy 明细去重`;
     }
     if (svg) renderTrendChart(svg, series);
   }
@@ -555,7 +619,6 @@
       ]);
       if (metricsRes.ok) {
         const data = await metricsRes.json();
-        const totalEl = document.getElementById("cockpitTotalProcessed");
         const deltaEl = document.getElementById("cockpitTodayDelta");
         const memSubEl = document.getElementById("cockpitMemorySub");
         const rateEl = document.getElementById("cockpitReusableRate");
@@ -567,8 +630,12 @@
         const reviewCard = document.getElementById("cockpitReviewCard");
         const navBadge = document.getElementById("navReviewBadge");
 
-        if (totalEl) totalEl.textContent = formatNumber(data.total_processed);
-        if (deltaEl) deltaEl.textContent = `+${formatNumber(data.today_count)} 今日`;
+        const erpTotal = Number(data.erp_written_total ?? 0);
+        const erpMonth = Number(data.erp_written_month ?? 0);
+        const erpToday = Number(data.erp_written_today ?? 0);
+        latestErpWritten = { total: erpTotal, month: erpMonth, today: erpToday };
+        applyActiveErpScope();
+        if (deltaEl) deltaEl.textContent = `+${formatNumber(erpToday)} 今日`;
         if (memSubEl) memSubEl.textContent = `记忆库 ${formatNumber(data.memory_total)} 条`;
         if (rateEl) rateEl.textContent = `${Number(data.reusable_rate || 0).toFixed(1)}%`;
         if (detailEl) {
@@ -599,8 +666,8 @@
           navBadge.hidden = pending <= 0;
         }
 
-        renderSparkline(document.getElementById("cockpitSparkline"), data.trend_7d || []);
-        rawTrendDaily = data.trend_180d || data.trend_15d || data.trend_7d || [];
+        renderSparkline(document.getElementById("cockpitSparkline"), data.erp_written_trend_7d || []);
+        rawTrendDaily = data.erp_written_trend_180d || [];
         applyActiveTrendRange();
         renderDonut(
           document.getElementById("cockpitDonutSvg"),
@@ -1042,6 +1109,7 @@
   document.addEventListener("DOMContentLoaded", () => {
     initCommandPalette();
     if (document.body.dataset.page === "overview") {
+      initErpScopeTabs();
       initTrendRangeTabs();
       initTrendResizeObserver();
       refreshCockpit();

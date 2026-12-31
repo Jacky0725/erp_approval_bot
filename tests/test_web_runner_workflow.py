@@ -64,6 +64,77 @@ class WorkflowSummaryTest(unittest.TestCase):
             self.assertEqual(metrics["trend_180d"][0]["iso"], "2025-08-01")
             self.assertEqual(metrics["trend_180d"][-15:], days)
 
+    def test_cockpit_erp_written_metrics_dedup_and_month_today_counts(self):
+        import json
+        from datetime import datetime
+        from web_runner import cockpit_metrics_summary
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wb = root / "data" / "workbuddy"
+            batches = {
+                "20261128_100000_b1": {
+                    "updated_at": "2026-12-05T09:00:00",
+                    "items": [
+                        {"key": "k1", "status": "saved", "input": {"试剂清单号": "SJ11", "_erp_record_id": "101", "序号": "7"}},
+                        {"key": "k2", "status": "review", "input": {"试剂清单号": "SJ11", "_erp_record_id": "102"}},
+                    ],
+                },
+                "20261215_100000_b2": {
+                    "updated_at": "2026-12-15T10:00:00",
+                    "items": [
+                        # Duplicate of (SJ11, 101) from Nov should not double-count or shift into Dec
+                        {"key": "k1_dup", "status": "saved", "input": {"试剂清单号": "SJ11", "_erp_record_id": "101"}},
+                        {"key": "k3", "status": "saved", "input": {"试剂清单号": "SJ12", "_erp_record_id": "201"}},
+                        {"key": "k4", "status": "pending", "input": {"试剂清单号": "SJ12", "_erp_record_id": "202"}},
+                    ],
+                },
+                "20261231_090000_b3": {
+                    "updated_at": "2026-12-31T09:00:00",
+                    "items": [
+                        {"key": "k5", "status": "saved", "input": {"试剂清单号": "SJ12", "_erp_record_id": "203"}},
+                        {"key": "k6", "status": "saved", "input": {"试剂清单号": "SJ12", "_erp_record_id": "204"}},
+                        {"key": "k7", "status": "failed", "input": {"试剂清单号": "SJ12", "_erp_record_id": "205"}},
+                    ],
+                },
+            }
+            for bname, payload in batches.items():
+                bdir = wb / bname
+                bdir.mkdir(parents=True)
+                (bdir / "state.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+            logs = root / "data" / "logs" / "runs"
+            logs.mkdir(parents=True)
+            (logs / "20260811_120000_suggestions.log").write_text(
+                "2026-08-11T12:00:00 START suggestions\n当前清单号: SJ11\n"
+                "Save verified for sequence 7: True (clicked_save=True)\n"
+                "Save verified for sequence 7: True (clicked_save=True)\n"
+                "Save verified for sequence 9: False (clicked_save=True)\n"
+                "Save result for sequence 10: True\n", encoding="utf-8")
+            (logs / "20261030_120000_suggestions.log").write_text(
+                "2026-10-30T12:00:00 START suggestions\n当前清单号: SJ11\n"
+                "[api_property_confirmed] sequence=7 record_id=101 category=普通类\n"
+                "当前清单号: SJ12\n"
+                "[api_property_confirmed] sequence=7 record_id=251 category=普通类\n", encoding="utf-8")
+            (logs / "20260810_120000_suggestions.log").write_text(
+                "2026-08-10T12:00:00 START suggestions\n当前清单号: SJ11\n"
+                "Save verified for sequence 8: True (clicked_save=True)\n", encoding="utf-8")
+
+            with (patch("web_runner.datetime") as clock, patch("web_runner.ReagentMemory.from_settings") as memory,
+                  patch("web_runner.manager.status", return_value={}), patch("web_runner.load_settings", return_value={})):
+                clock.now.return_value = datetime(2026, 12, 31, 13, 45)
+                memory.return_value.path = root / "missing_memory.sqlite"
+                metrics = cockpit_metrics_summary(root)
+
+            self.assertEqual(metrics["erp_written_total"], 5)
+            self.assertEqual(metrics["erp_written_by_month"], {"2026-08": 1, "2026-10": 1, "2026-12": 3})
+            self.assertEqual(sum(day["approved"] for day in metrics["erp_written_trend_180d"]), 5)
+            self.assertEqual(metrics["erp_written_month"], 3)
+            self.assertEqual(metrics["erp_written_today"], 2)
+            self.assertEqual(len(metrics["erp_written_trend_7d"]), 7)
+            self.assertEqual(metrics["erp_written_trend_7d"][-1]["iso"], "2026-12-31")
+            self.assertEqual(metrics["erp_written_trend_7d"][-1]["approved"], 2)
+
     def test_legacy_write_failure_row_is_exposed_as_write_verification(self) -> None:
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "review_queue.xlsx"

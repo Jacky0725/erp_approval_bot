@@ -266,5 +266,32 @@ class DingTalkNotifierTests(unittest.TestCase):
                 self.assertIn("序号5 3,3-三甲基-1-丙炔；序号11 4-苯基异丁炔", markdown)
 
 
+    def test_saved_unverified_with_library_still_reminds_for_review(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            batch_dir = root / "data" / "workbuddy" / "20261231_140000_abcd1234"
+            batch_dir.mkdir(parents=True)
+            (batch_dir / "state.json").write_text(json.dumps({
+                "batch_id": "20261231_140000_abcd1234",
+                "status": "completed",
+                "generate_library": True,
+                "items": [
+                    {
+                        "status": "saved",
+                        "model_adopted_unverified": True,
+                        "library": {"status": "created_verified", "detail": "试剂库新建成功"},
+                        "input": {"试剂清单号": "SJ202612300022", "序号": "1315", "试剂名称": "1%氯金酸", "CAS号": ""},
+                    },
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+            items = workbuddy_unapproved_items(
+                root,
+                ["[workbuddy progress] 批次 20261231_140000_abcd1234：准备处理"],
+            )
+            self.assertEqual(len(items), 1)
+            self.assertTrue(items[0]["maintenance_only"])
+            self.assertEqual(items[0]["reason"], "已写入ERP及试剂库，待人工复核")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -10,7 +10,7 @@ from typing import Any
 
 from category_mapper import to_erp_property
 from reagent_identity import ReagentIdentityResolver
-from rule_engine import ANILINE_RULE, CYCLIC_THIOETHER, RuleEngine
+from rule_engine import ANILINE_RULE, CYCLIC_THIOETHER, GRIGNARD_RULE, ZERO_DOSE, RuleEngine, normalize_dose_groups
 from workbuddy_identity import parse_identity_assessment, explicit_unknown_name_rule
 from workbuddy_result_writer import valid_basis
 
@@ -18,6 +18,10 @@ VERSION = "rule-first-20261208-v2-sources"
 INSTRUCTIONS = (
     "【模型主判、规则校验】输入的本地名称规则命中是预判，须先确认身份；不可漏用巯基/硫醇/吡啶等规则。"
     "汇总全部命中按本批类别优先级判定，不能直接以普通类兜底。"
+    "适用BUS-REA-ORG-MG-001时，苄基、长链、杂芳基等格氏试剂和MeMgCl等缩写均按强反应性比较优先级，"
+    "不能仅凭含溴碘或溶剂易燃改判。普通卤化镁、合成用途及未确认的分子式不能据此类推。"
+    "H310（皮肤接触致命）适用于经皮急性毒性第1和第2类，不能单独推定第1类或经皮LD50≤50 mg/kg。"
+    "不得把ATE、零值或区间端点当作实测LD50。缺少独立拒收依据时保留人工复核。"
     "在身份JSON补充verified_name、verified_cas（来源实际确认的物质名/CAS，无则空）。"
     "若为名称明确的多组分混合物（如酚氯仿），顶层verified_cas与source_url留空，填写components:[{name,verified_cas,source_id,source_url}]逐组分提供独立来源，并在rule_facts按entity_cas分别附原文；程序将逐组分核验并按优先级汇总。"
     "需要物化事实的规则，请在同一身份JSON中附rule_facts:[{source_id:已提供来源编号,source_url:实际来源URL,quotes:[连续原文片段1,连续原文片段2],entity_cas:该实体CAS}]。"
@@ -451,9 +455,44 @@ def _classify_mixture(engine: RuleEngine, item: dict, row: dict, source: dict, s
     }
 
 
+H310_SIGNAL = re.compile(r"(?<![a-z])H\s*310(?!\d)|皮肤接触致命|接触皮肤致命|经皮致命|fatal\s+in\s+contact\s+with\s+skin", re.I)
+
+
+def _guard_rejection(result: dict, audit: dict, model: dict, settings: dict) -> None:
+    """Keep unsupported rejections on hold, including explicit model overrides."""
+    target = to_erp_property("拒收类", settings)
+    if not target or to_erp_property(model["物化特性类别"], settings) != target:
+        return
+    if audit["decision_origin"] == "rule_engine" and not audit["rule_result"].get("need_manual_review"):
+        return
+    facts = "\n".join(f["quote"] for f in audit["accepted_facts"])
+    evidence = "\n".join([model["判断依据"], result["判断依据"], facts])
+    if H310_SIGNAL.search(evidence):
+        origin = "h310_missing_proof"
+        issue = "H310涵盖经皮急性毒性第1、2类，不能单独推定经皮LD50≤50 mg/kg，须核实独立拒收依据。"
+    elif ((audit.get("rule_result") or {}).get("dose_range_issue") or RuleEngine.dose_range_issue(facts)
+          or ZERO_DOSE.search(normalize_dose_groups(evidence))):
+        origin = "ld50_missing_proof"
+        issue = "LD50含零值、区间或单侧限值，须核实独立拒收依据。"
+    else:
+        return
+    result["物化特性类别"] = audit["final_category"] = "需人工复核"
+    result["判断依据"] += "\n" + issue
+    audit["decision_origin"] = origin
+    audit.pop("model_adoption", None)
+
+
 def classify(engine: RuleEngine, item: dict, row: dict, trace: list[dict], settings: dict,
              *, source_records: list[dict] | None = None,
              require_query_verification: bool = True) -> tuple[dict, dict]:
+    result, audit = _classify(engine, item, row, trace, settings, source_records=source_records,
+                              require_query_verification=require_query_verification)
+    _guard_rejection(result, audit, row, settings)
+    return result, audit
+
+
+def _classify(engine: RuleEngine, item: dict, row: dict, trace: list[dict], settings: dict,
+              *, source_records: list[dict] | None, require_query_verification: bool) -> tuple[dict, dict]:
     from workbuddy_sources import (source_index, resolve_source, source_cas, bind_identity, segments, locate,
                                    rule_atoms, hydrate_form, same_hydrate_sources)
     from workbuddy_aqueous import (RULE_ID as AQUEOUS_RULE, aqueous_assessment, explicit_nonwater_solvent,
@@ -695,6 +734,8 @@ def classify(engine: RuleEngine, item: dict, row: dict, trace: list[dict], setti
     matched = decision.get("matched_rule_ids", [])
     family_input = (not raw_cas and not local and parsed.get("status") == "input_only"
                     and name == raw_name and (ANILINE_RULE in matched or (
+                        GRIGNARD_RULE in matched and GRIGNARD_RULE in pre.get("matched_rule_ids", [])
+                        and not any(item["input"].get(k) for k in ("desc", "_formulation_spec"))) or (
                         "LEGACY-ODO-0055" in matched and CYCLIC_THIOETHER.fullmatch(raw_name)
                         and not any(item["input"].get(k) for k in ("desc", "_formulation_spec")))))
     identity_eligible = bool(explicit_unknown or local_only or identity_ok or name_decision or aqueous_applied
@@ -737,12 +778,9 @@ def classify(engine: RuleEngine, item: dict, row: dict, trace: list[dict], setti
         origin = "rule_engine_review"
         result["判断依据"] += "\n本地规则已有命中但要求复核，不允许模型兜底清除复核标记。" + str(decision.get("reason") or "")
     if eligible and category and (category != "普通类" or decision.get("matched_rule_ids") or named_applied):
-        def rank(value: str) -> int:
-            mapped = to_erp_property(value, settings)
-            return next((i for i, c in enumerate(engine.priority) if c == value or
-                         mapped and to_erp_property(c, settings) == mapped), 999)
         model = row["物化特性类别"]
-        if not explicit_unknown and rank(model) < rank(category) and model not in {"未知类", "需人工复核"}:
+        if (not explicit_unknown and model not in {"未知类", "需人工复核"}
+                and _rank_category(engine, model, settings) < _rank_category(engine, category, settings)):
             # Missing verifiable facts must not silently downgrade a higher hazard.
             result["物化特性类别"] = "需人工复核"
             origin = "higher_model_hazard_without_rule_proof"
@@ -976,6 +1014,67 @@ def publish_local_aqueous_result(bridge: Any, state: dict) -> None:
     freeze_and_publish_headless_result(bridge, state, judgments)
 
 
+def write_first(state: dict) -> bool:
+    return bool(state.get("model_solution_judgment") and state.get("adopt_explicit_model_category"))
+
+
+def arbitrate(engine: RuleEngine, item: dict, result: dict, entry: dict, model: dict, settings: dict) -> None:
+    """Resolve a writable category separately from permission to generate the library or approve."""
+    origin = entry["decision_origin"]
+    decision = entry.get("rule_result") or {}
+    rule = result["物化特性类别"] if origin == "rule_engine" else ""
+    if origin == "higher_model_hazard_without_rule_proof":
+        rule = decision.get("final_category") or ""
+    proposal = model["物化特性类别"]
+    target = to_erp_property(proposal, settings)
+    rule_target = to_erp_property(rule, settings)
+    conflict = bool(rule_target and target and rule_target != target and target != "未知类")
+    chosen = result["物化特性类别"]
+    pending = False
+    if rule_target:
+        chosen = rule
+        if conflict:
+            plan = item.get("name_rule_plan") or {}
+            ids = set(decision.get("matched_rule_ids") or [])
+            exact = any(r.rule_id in ids and r.match_type in {"exact", "equals"} for r in engine.rules)
+            # A name-only match does not become precise merely because unrelated facts were found.
+            precise = (exact or (plan.get("identity_check_exempt") and plan.get("final_category") == rule)
+                       or entry.get("source_binding") in {"local_named_pure_rule", "local_aqueous_rule"})
+            fact_match = entry.get("accepted_facts") and ids - set(plan.get("matched_rule_ids") or [])
+            # Even a confirmed name match cannot rule out a higher hazard in the actual formulation.
+            if origin == "higher_model_hazard_without_rule_proof" or not (precise or fact_match):
+                pending = True
+                chosen = min((rule, proposal), key=lambda c: _rank_category(engine, c, settings))
+    elif origin != "candidate_categories" or not to_erp_property(chosen, settings):
+        if target:
+            chosen = proposal
+            pending = not (origin == "llm_fallback" and entry.get("identity_verified")
+                           and entry.get("accepted_facts") and not entry.get("rejected_facts"))
+        elif {chosen, proposal} <= {"需人工复核", "无法判定", "证据不足", ""}:
+            chosen = "未知类"
+            pending = True
+    if not to_erp_property(chosen, settings):
+        return  # Keep illegal or ambiguous mappings blocked.
+    if chosen == proposal and target and target != rule_target:
+        if chosen != result["物化特性类别"]:
+            result["判断依据"] = model["判断依据"] + "\n" + result["判断依据"]
+            entry["decision_origin"] = "explicit_model_category"
+            entry.pop("verified_spelling", None)
+        _guard_rejection(result, entry, model, settings)
+        if entry["decision_origin"] in {"h310_missing_proof", "ld50_missing_proof"}:
+            chosen = rule if rule_target else "未知类"
+            pending = True
+    placeholder = chosen == "未知类" and not rule_target and proposal != "未知类"
+    pending = pending or chosen == "未知类"
+    entry["model_adoption"] = {"rule_category": rule or "需人工复核", "model_category": proposal,
+        "overrode_rule_category": bool(rule_target and chosen != rule and chosen == proposal),
+        "pending": pending, "conflict": conflict and pending, "placeholder": placeholder}
+    result["物化特性类别"] = entry["final_category"] = chosen
+    if pending or conflict:
+        result["判断依据"] += (f"\n规则：{rule or '未确定'}，模型：{proposal}，裁决：{chosen}。"
+                           + ("暂定写入，待核验。" if pending else "采用已核实规则。"))
+
+
 def adopted_model_decisions(bridge: Any, state: dict) -> dict[str, dict]:
     if not state.get("adopt_explicit_model_category") or not state.get("rule_decisions_sha256"):
         return {}
@@ -993,7 +1092,8 @@ def adopted_model_decisions(bridge: Any, state: dict) -> dict[str, dict]:
     return {key: entry["model_adoption"] for key, entry in decisions.items()}
 
 
-def finalize(bridge: Any, state: dict, rows: list[dict], trace: list[dict] | None = None) -> list[dict]:
+def finalize(bridge: Any, state: dict, rows: list[dict], trace: list[dict] | None = None, *,
+             preserved_rows: dict[str, dict[str, str]] | None = None) -> list[dict]:
     if state.get("rule_first_version") != VERSION:
         return rows  # Existing frozen historical batches are never silently reclassified.
     engine = engine_for(bridge, state)
@@ -1019,12 +1119,26 @@ def finalize(bridge: Any, state: dict, rows: list[dict], trace: list[dict] | Non
         from workbuddy_evidence import original_model_checkpoint, repair_model_judgments
         checkpoint = original_model_checkpoint(bridge, state)
         # Prefer a clear follow-up category, preserving a clear first answer if follow-up is inconclusive.
-        for reply in [*(checkpoint[0] if checkpoint else rows), *repair_model_judgments(bridge, state)]:
+        followup = rows if write_first(state) else repair_model_judgments(bridge, state)
+        for reply in [*(checkpoint[0] if checkpoint else rows), *followup]:
             target = to_erp_property(reply["物化特性类别"], bridge.settings)
             if target and valid_basis(reply["判断依据"]):
                 originals[reply["记录ID"]] = (reply, target)
     for row in rows:
         item = items[row["记录ID"]]
+        if preserved_rows and row["记录ID"] in preserved_rows:
+            kept = dict(preserved_rows[row["记录ID"]], 记录ID=row["记录ID"])
+            resolved = kept
+            entry = {
+                "record_id": row["记录ID"],
+                "reagent_name": item["input"].get("试剂名称", ""),
+                "final_category": kept["物化特性类别"],
+                "decision_origin": "reused_saved_sibling",
+                "accepted_facts": [],
+            }
+            final.append(resolved)
+            audit.append(entry)
+            continue
         # Reuse only identical evidence, formulation and model answers in this frozen batch.
         cache_key = None
         if state.get("model_solution_judgment") and not item.get("rejudges"):
@@ -1045,7 +1159,10 @@ def finalize(bridge: Any, state: dict, rows: list[dict], trace: list[dict] | Non
             resolved["物化特性类别"] = entry["final_category"] = "需人工复核"
             resolved["判断依据"] += "\n复判未补齐上一批吸入试验的相态或时长。"
             entry["decision_origin"] = "prior_exposure_unresolved"
-        if item["key"] in originals:
+        if write_first(state):
+            original = originals[item["key"]][0] if item["key"] in originals else row
+            arbitrate(engine, item, resolved, entry, original, bridge.settings)
+        elif item["key"] in originals:
             original, model_target = originals[item["key"]]
             rule_category = resolved["物化特性类别"]
             overridden = model_target != to_erp_property(rule_category, bridge.settings)
@@ -1055,6 +1172,7 @@ def finalize(bridge: Any, state: dict, rows: list[dict], trace: list[dict] | Non
                 resolved["判断依据"] = original["判断依据"] + "\n按本批策略采纳模型的明确类别。"
                 entry["decision_origin"] = "explicit_model_category"
                 entry.pop("verified_spelling", None)
+                _guard_rejection(resolved, entry, original, bridge.settings)
         if entry.get("verified_spelling"):
             items[row["记录ID"]]["verified_spelling"] = entry["verified_spelling"]
         final.append(resolved)

@@ -208,6 +208,8 @@ class ApprovalFlowMixin:
             resume_task = os.getenv("RESUME_STOPPED_TASK_ID", "")
             isolate_pauses = isolates_paused_workbuddy("workbuddy_loop", os.environ, resume_task)
             reported_holds: dict[str, int] = {}
+            recovery_checked = False
+            isolated_checked = False
             task_rules = hashlib.sha256(bridge.rules_path().read_bytes()).hexdigest()
             canary_batch_id = (TaskControl(self.root_dir).get(task_id).get("details", {}).get("canary_batch_id")
                                if canary and task_id else None)
@@ -240,6 +242,17 @@ class ApprovalFlowMixin:
                 if controlled and set(numbers) != {row["试剂清单号"] for row in controlled["inputs"]}:
                     raise ValueError("所选清单与受控重跑范围不一致，未执行。")
                 scope = set(numbers)
+                if (not recovery_checked and not dry_run and not controlled and not target_erp_ids
+                        and not canary and not resume_task and configured_mode == "headless"
+                        and not self._truthy(os.getenv("WORKBUDDY_AUTO_PASS", "false"))
+                        and scope.intersection({"SJ202612170010", "SJ202612170013", "SJ202612170014", "SJ202612170015"})
+                        and (bridge.directory / "recovery_20261217/request.json").exists()):
+                    from workbuddy_recovery_20261217 import consume
+                    consume(bridge, client, scope)
+                    recovery_checked = True
+                if not isolated_checked and not dry_run and not controlled and not canary:
+                    bridge.release_safe_isolated_batches(client, scope, dry_run=dry_run)
+                    isolated_checked = True
                 batches = bridge.batches()
                 if not dry_run and not target_erp_ids:
                     from workbuddy_reconciliation import reconcile

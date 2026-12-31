@@ -135,7 +135,10 @@ class ManualReviewAdviceTest(unittest.TestCase):
             "search_cas": "",
         }
         bot = _Bot()
-        with patch.dict("os.environ", {"ENABLE_LLM_MANUAL_REVIEW_ADVICE": "true"}, clear=False), patch(
+        with patch.dict("os.environ", {
+            "ENABLE_LLM_MANUAL_REVIEW_ADVICE": "true",
+            "ADOPT_LLM_SECOND_OPINION_WHEN_RULE_UNRESOLVED": "false",
+        }, clear=False), patch(
             "approval_flow.LlmExtractor", FakeExtractor
         ):
             extracted, classification = bot.extract_and_classify_worker(item, FakeRuleEngine())  # type: ignore[arg-type]

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import hashlib
+import unicodedata
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
@@ -18,6 +19,41 @@ NAMED_ORDINARY_RULES = {"BUS-NOR-ORTHOVANADATE-001", "BUS-NOR-SELECTED-ACIDS-001
 FLAMMABLE_CATEGORY = "易燃液体"
 IRRITANT_CATEGORY = "刺激性"
 ANILINE_RULE = "BUS-TOX-ANILINE-TEMP-001"
+GRIGNARD_RULE = "BUS-REA-ORG-MG-001"
+# Match the carbon substituent adjacent to the magnesium halide. The workbook's
+# old wildcard also spanned unrelated compounds and even separate input fields.
+_ORG_CN = (
+    r"(?:[甲乙丙丁戊己庚辛壬癸烷烯炔芳苯苄萘芴]|吡啶|噻吩|呋喃|联苯|烯丙|炔丙|"
+    r"甲苯|苯乙烯|环己烯|环戊烯|金刚烷|十[一二三四五六七八九]?)基|苄"
+)
+_ORG_EN = (
+    r"(?:methyl|ethyl|propyl|butyl|pentyl|amyl|hexyl|heptyl|octyl|nonyl|decyl|dodecyl|"
+    r"alkyl|aryl|phenyl|benzyl|vinyl|allyl|alkynyl|ethynyl|propynyl|propargyl|"
+    r"tolyl|naphthyl|pyridyl|thienyl|furyl|styryl|mesityl|cyclohexenyl)"
+)
+_GRIGNARD = re.compile(
+    rf"(?:{_ORG_CN})[ \t‐‑–-]*(?:[氯溴碘]化镁|Mg(?:Cl|Br|I)(?![a-z0-9]))"
+    rf"|[氯溴碘]化(?:{_ORG_CN})镁"
+    rf"|{_ORG_EN}[\s-]*magnesium[\s-]*(?:chloride|bromide|iodide)"
+    r"|(?<![a-z])(?:Me|Et|Ph|Bn|(?:[nist]-?)?(?:Pr|Bu)|CH3|CD3|C2H5|C3H7|C4H9|C6H5|C6H5CH2)"
+    r"[\s-]*Mg[\s-]*(?:Cl|Br|I)(?![a-z0-9])"
+    r"|格氏试剂|格林尼亚试剂|Grignard\s*reagents?\b", re.I)
+
+
+def _grignard_match(value: str) -> str:
+    text = unicodedata.normalize("NFKC", re.sub(r"&nbsp;?", " ", value, flags=re.I))
+    for clause in re.split(r"[\n;；。]", text):
+        for match in _GRIGNARD.finditer(clause):
+            before = clause[:match.start()]
+            if re.search(r"(?:非|不是|不属(?:于)?|不含|无(?!水)|用于|制备|合成|不兼容|避免接触|"
+                         r"\b(?:not|no|without|for|incompatible with)(?: a)?)\s*[^,，、]{0,18}$", before, re.I):
+                continue
+            if re.match(r"\s*(?:专用|用|溶剂|反应后|废液|淬灭剂|solvent\b)", clause[match.end():], re.I):
+                continue
+            return match[0]
+    return ""
+
+
 DIAZONIUM_RULE = "BUS-EXP-ARYLDIAZONIUM-001"
 MERCAPTOETHANOL_RULE = "BUS-TOX-MERCAPTOETHANOL-001"
 # Exact, anchored names only. A diazo fragment or a thiol in a derivative
@@ -29,6 +65,17 @@ NAME_EXAMPLES = {
     DIAZONIUM_RULE: ("易爆类", "重氮化物", re.compile(_SALT, re.I)),
     MERCAPTOETHANOL_RULE: ("高毒类", "2-巯基乙醇", re.compile(rf"{_THIOL}(?:\({_THIOL}\))?", re.I)),
 }
+GROUPED_DOSE = re.compile(
+    r"(?<![\da-z.,])[1-9]\d{0,2}(?:[,\u00a0\u202f\u2009 ]\d{3})+"
+    r"(?=(?:\.\d+)?\s*(?:[muμµ]?g/kg|[-–—~～至]\s*\d[\d,.\u00a0\u202f\u2009 ]*\s*[muμµ]?g/kg))", re.I)
+ZERO_DOSE = re.compile(r"(?<![\d.,])0+(?:\.0+)?\s*[muμµ]?g/kg", re.I)
+
+
+def normalize_dose_groups(text: str) -> str:
+    # Normalize before range/bound checks. Never join the '50' in 'LD50 100 mg/kg'.
+    return GROUPED_DOSE.sub(lambda m: re.sub(r"[,\s]", "", m[0]), text)
+
+
 DOSE_BOUND = re.compile(
     r"(?:[<>≤≥≦≧]=?|不超过|不高于|小于等于|小于|大于等于|大于|至少|至多)\s*"
     r"\d+(?:,\d{3})*(?:\.\d+)?\s*[muμµ]?g/kg", re.I)
@@ -910,6 +957,15 @@ class RuleEngine:
         return re.sub(r"\s+", "", name.translate(str.maketrans("（）－", "()-"))).lower()
 
     def _structured_rule_hits(self, rule: Rule, reagent_info: dict[str, Any]) -> list[str]:
+        # Adapt the legacy pattern only. A replacement pattern in a later
+        # workbook must continue through the configurable regex path.
+        if rule.rule_id == GRIGNARD_RULE and rule.match_type == "regex" and any(
+                "格氏试剂" in p and ".{0,12}" in p for p in rule.explanation_keywords):
+            for key, value in reagent_info.items():
+                raw = self._raw_scoped_text({key: value}, rule.field_scope)
+                if raw and (hit := _grignard_match(raw)):
+                    return [f"{rule.rule_id}:{hit}"]
+            return []
         if rule.rule_id in NAME_EXAMPLES:
             _, example, pattern = NAME_EXAMPLES[rule.rule_id]
             name = self._example_name(reagent_info)
@@ -1270,7 +1326,9 @@ class RuleEngine:
 
     @staticmethod
     def dose_range_issue(text: str) -> str:
-        for clause in re.split(r"[;；。\n]", text):
+        for clause in re.split(r"[;；。\n]", normalize_dose_groups(text)):
+            if re.search(r"ld\s*50|半数致死量", clause, re.I) and ZERO_DOSE.search(clause):
+                return "LD50 为零，须核对原文和单位，不能按剧毒阈值判定。"
             if re.search(r"ld\s*50|半数致死量", clause, re.I) and DOSE_BOUND.search(clause):
                 return "LD50 仅提供上下限之一，须核实是否跨越毒性阈值，不能采用边界值。"
             if re.search(r"ld\s*50", clause, re.I) and DOSE_RANGE.search(clause):
@@ -2540,7 +2598,7 @@ class RuleEngine:
     @staticmethod
     def _toxicity_values(text: str) -> list[tuple[float, str, str]]:
         values: list[tuple[float, str, str]] = []
-        normalized = text.replace("μ", "u").replace("µ", "u")
+        normalized = normalize_dose_groups(text.replace("μ", "u").replace("µ", "u"))
         # Never read a range's upper bound as an exact dose, including reversed
         # SDS columns ("98-162 mg/kg LD50 oral, 112-224 mg/kg LD50 skin").
         if DOSE_BOUND.search(normalized):
@@ -2598,13 +2656,21 @@ class RuleEngine:
                 context_start = endpoint.start()
                 context_end = dose_end
             elif any(RuleEngine._toxicity_route_flags(own_prefix)[:2]):
+                # Evidence fragments are joined by newlines. A truncated route
+                # in the previous fragment must not override this line's route.
+                line_start = normalized.rfind("\n", context_start, endpoint.start()) + 1
+                if line_start > context_start and any(
+                        RuleEngine._toxicity_route_flags(normalized[line_start:value_match.end()])):
+                    context_start = line_start
                 context_end = value_match.end()
             else:
                 boundary = re.search(r"[;；。\n]", normalized[value_match.end():context_end])
                 if boundary:
                     context_end = value_match.end()+boundary.start()
             context = normalized[context_start:context_end].lower()
-            values.append((float(value_match.group(1).replace(",", "")), value_match.group(2).lower(), context))
+            value = float(value_match.group(1).replace(",", ""))
+            if value > 0:
+                values.append((value, value_match.group(2).lower(), context))
         return values
 
     @staticmethod

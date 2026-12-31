@@ -12,6 +12,30 @@ from rule_engine import Rule, RuleEngine  # noqa: E402
 
 
 class RuleEngineToxicityTest(unittest.TestCase):
+    def test_route_from_previous_fragment_cannot_claim_new_oral_dose(self):
+        text = "大鼠经口LD50为180mg/kg,兔经皮\n其他描述\n急性毒性:大鼠经口LD50:180mg/kg"
+        doses = RuleEngine._toxicity_values(text)
+        self.assertEqual(len(doses), 2)
+        for _, _, context in doses:
+            self.assertEqual(RuleEngine._toxicity_route_flags(context)[:2], (True, False))
+
+    def test_grouped_ld50_and_invalid_zero(self):
+        for separator in (" ", "\u00a0", "\u202f", "\u2009", ","):
+            number = f"2{separator}000"
+            for dose in (f"300 - {number}", f"1{separator}000 - {number}", f">{number}"):
+                text = f"经皮 LD50 - rat - {dose} mg/kg"
+                self.assertEqual(RuleEngine._toxicity_values(text), [])
+                self.assertTrue(RuleEngine.dose_range_issue(text))
+            text = f"oral LD50 {number}.5 mg/kg"
+            self.assertEqual(RuleEngine._toxicity_values(text)[0][0], 2000.5)
+        for value in ("0", "000", "0.00"):
+            text = f"dermal LD50 {value} mg/kg"
+            self.assertEqual(RuleEngine._toxicity_values(text), [])
+            self.assertTrue(RuleEngine.dose_range_issue(text))
+        for number in ("0.5", "100", "200"):
+            text = f"oral LD50 {number} mg/kg"
+            self.assertEqual(RuleEngine._toxicity_values(text)[0][0], float(number))
+
     def test_suggested_category_can_drive_rule_match(self) -> None:
         engine = RuleEngine(
             rules=[
