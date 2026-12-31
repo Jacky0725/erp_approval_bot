@@ -64,3 +64,10 @@
   - 现有回归：`pytest -q tests/test_workbuddy_bridge.py tests/test_workbuddy_headless.py tests/test_workbuddy_decision.py tests/test_workbuddy_reconciliation.py tests/test_workbuddy_autopass.py tests/test_dingtalk_state.py tests/test_web_runner_workflow.py` → **409 passed, 1 warning**（既有 `StarletteDeprecationWarning`）。
   - 新增单测：`pytest -q tests/test_efficiency_hardening.py` → **4 passed**。
   - 未重启当前后台运行的本地 Web UI 服务，未自动清理 `data/logs/` 历史备份文件。
+
+
+## 七、V1.0.10 提交推送与 GitHub Release 发布
+
+- **提交与标签**：`f7c64943`（主发布提交，刻意排除本机 `config/settings.yaml`）→ `6c623c35`（补齐 CI 无 CLI 环境的 `_make_fake_cli_env` 隔离）；标签 `v1.0.10` 指向 `6c623c35`。
+- **GitHub Actions 构建验收**：Run `52930429818`（`build-release`，6m58s 全绿）：1,866 项测试 + 489 个子测试通过、文件校验、Windows Defender 扫描与 Setup 安装卸载生命周期验证全部通过。
+- **正式 Release**：`https://github.com/Jacky0725/erp_approval_bot/releases/tag/v1.0.10`（`isDraft=false`、`isPrerelease=false`），已上传全部 7 项 Windows 资产（Setup、Core ZIP、Browser ZIP、`release-manifest.json` 及 3 份 `.size.json`）。
