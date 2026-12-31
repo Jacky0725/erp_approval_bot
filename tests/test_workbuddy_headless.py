@@ -1357,7 +1357,7 @@ def test_execute_batch_preserves_saved_sibling_without_repair(tmp_path, monkeypa
     state["require_query_verification"] = True
     bridge.save(state)
 
-    headless = wh.WorkBuddyHeadless({"enabled": True, "mode": "headless"})
+    headless = wh.WorkBuddyHeadless(_make_fake_cli_env(tmp_path))
     for item in state["items"]:
         prior_item = {
             "key": "prior-" + item["key"][:8],
@@ -1373,7 +1373,6 @@ def test_execute_batch_preserves_saved_sibling_without_repair(tmp_path, monkeypa
         headless._judged_groups[group_key] = (prior_item, prior_item["result"], ())
 
     called_repair = []
-    monkeypatch.setattr(wh, "preflight", lambda *_: "")
     monkeypatch.setattr(headless, "_run_process", lambda *_, **__: (_ for _ in ()).throw(AssertionError("should not invoke CLI")))
     monkeypatch.setattr(wh, "complete_evidence",
                         lambda _b, _s, rows, _t, _q, **_kw: (called_repair.append(_kw.get("skip_repair_keys")), (rows, {"evidence_repair_count": 0}))[1])
