@@ -1373,6 +1373,7 @@ def test_execute_batch_preserves_saved_sibling_without_repair(tmp_path, monkeypa
         headless._judged_groups[group_key] = (prior_item, prior_item["result"], ())
 
     called_repair = []
+    monkeypatch.setattr(wh, "preflight", lambda *_: "")
     monkeypatch.setattr(headless, "_run_process", lambda *_, **__: (_ for _ in ()).throw(AssertionError("should not invoke CLI")))
     monkeypatch.setattr(wh, "complete_evidence",
                         lambda _b, _s, rows, _t, _q, **_kw: (called_repair.append(_kw.get("skip_repair_keys")), (rows, {"evidence_repair_count": 0}))[1])
